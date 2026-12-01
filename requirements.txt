@@ -1,4 +1,4 @@
-git+https://github.com/iqoptionapi/iqoptionapi.git
+iqoptionapi==7.1.1
 websocket-client==0.56.0
 requests>=2.31,<3
 pandas>=2.1,<3
