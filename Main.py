@@ -155,14 +155,29 @@ def connect_iq():
 def candles_to_df(rows):
     if not rows:
         return pd.DataFrame()
-    frame = pd.DataFrame(rows)
-    required = {"open", "close", "high", "low"}
-    if not required.issubset(frame.columns):
-        log.warning("DATA: candle response missing OHLC fields; received=%s", list(frame.columns))
+
+    df = pd.DataFrame(rows)
+
+    # IQ Option uses "max" and "min", not "high" and "low".
+    if "high" not in df.columns and "max" in df.columns:
+        df = df.rename(columns={"max": "high"})
+
+    if "low" not in df.columns and "min" in df.columns:
+        df = df.rename(columns={"min": "low"})
+
+    needed = ["open", "close", "high", "low"]
+
+    if not all(col in df.columns for col in needed):
+        log.warning(
+            "Candle fields still missing. Received: %s",
+            list(df.columns)
+        )
         return pd.DataFrame()
-    for column in required:
-        frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    return frame.dropna(subset=list(required)).reset_index(drop=True)
+
+    for col in needed:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    return df.dropna(subset=needed).reset_index(drop=True)
 
 
 def calc_rsi(series, period=14):
