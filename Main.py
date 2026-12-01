@@ -1,3 +1,12 @@
+import os, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+def _dummy():
+    port = int(os.environ.get("PORT", 10000))
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"Bot is running")
+        def log_message(self, *a): pass
+    HTTPServer(("0.0.0.0", port), H).serve_forever()
+threading.Thread(target=_dummy, daemon=True).start()
 import os, time, requests, threading
 import yfinance as yf
 import pandas as pd
