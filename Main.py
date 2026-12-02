@@ -147,6 +147,7 @@ _init_cache = {"ts": 0.0, "data": None, "failed_ts": 0.0}
 _pairs_cache = {"ts": 0.0, "pairs": []}
 _trend_cache = {}
 last_scan_info = {"checked": 0, "setups": 0, "no_setup": 0, "valid": 0, "best": "none", "at": "never"}
+last_init_summary = {"state": "not_requested"}
 
 
 # ---------------------------------------------------------------------------
@@ -446,14 +447,39 @@ def higher_timeframe(timeframe):
 # ---------------------------------------------------------------------------
 # Broker approval checks: availability and payout
 # ---------------------------------------------------------------------------
-def get_binary_init():
-    """Binary/turbo init data, avoiding the digital endpoint that can hang.
+def binary_init_summary(data):
+    """Safe, compact visibility into the broker payload without logging it raw."""
+    summary = {"root_keys": list(data.keys())[:20], "sections": {}}
+    requested = (
+        [p.strip().upper() for p in IQ_PAIRS_RAW.split(",") if p.strip()]
+        if IQ_PAIRS_RAW.upper() != "ALL" else list(DEFAULT_PAIRS)
+    )
+    for kind in ("binary", "turbo"):
+        section = data.get(kind)
+        actives = section.get("actives") if isinstance(section, dict) else None
+        actives = actives if isinstance(actives, dict) else {}
+        names = [active_name(a) for a in actives.values() if isinstance(a, dict)]
+        matching = {}
+        for asset in requested:
+            records = [a for a in actives.values()
+                       if isinstance(a, dict) and active_name(a) == asset]
+            matching[asset] = [{
+                "enabled": a.get("enabled"),
+                "suspended": a.get("is_suspended"),
+                "commission": (((a.get("option") or {}).get("profit") or {}).get("commission")),
+                "fields": list(a.keys())[:16],
+            } for a in records[:3]]
+        summary["sections"][kind] = {
+            "active_count": len(actives),
+            "sample_names": names[:12],
+            "requested_matches": matching,
+        }
+    return summary
 
-    The library's get_all_open_time() always calls the digital underlying
-    endpoint, and get_all_profit() can loop forever when init fails. This uses
-    get_all_init_v2(), which returns None after 30s, and caches failures so a
-    broken endpoint cannot stall every scan.
-    """
+
+def get_binary_init():
+    """Binary/turbo init data, avoiding the digital endpoint that can hang."""
+    global last_init_summary
     now = time.time()
     if _init_cache["data"] is not None and now - _init_cache["ts"] < 60:
         return _init_cache["data"]
@@ -465,6 +491,7 @@ def get_binary_init():
                 raise RuntimeError("Not connected")
             data = api.get_all_init_v2()
     except Exception as exc:
+        last_init_summary = {"state": "exception", "error": str(exc)[:240]}
         log.warning("Binary init lookup failed: %s", exc)
         _init_cache["failed_ts"] = now
         return None
@@ -475,13 +502,17 @@ def get_binary_init():
         elif isinstance(data.get("msg"), dict):
             data = data["msg"]
         if not all(isinstance(data.get(kind), dict) for kind in ("binary", "turbo")):
+            last_init_summary = {"state": "unexpected_shape", "root_keys": list(data)[:20]}
             log.warning("Binary init payload missing binary/turbo sections; keys=%s", list(data)[:12])
             _init_cache["failed_ts"] = now
             return None
+        last_init_summary = {"state": "received", **binary_init_summary(data)}
+        log.info("Binary init received: %s", json.dumps(last_init_summary, separators=(",", ":")))
         _init_cache["data"] = data
         _init_cache["ts"] = now
         return data
-    log.warning("Binary init lookup returned no data")
+    last_init_summary = {"state": "empty_or_timeout", "returned_type": type(data).__name__}
+    log.warning("Binary init lookup returned no data (type=%s)", type(data).__name__)
     _init_cache["failed_ts"] = now
     return None
 
@@ -1271,6 +1302,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "last_scan": last_scan_info,
                     "binary_init_cached": _init_cache["data"] is not None,
                     "binary_init_failed_at": _init_cache["failed_ts"] or None,
+                    "binary_init_summary": last_init_summary,
                     "uptime_seconds": int(time.time() - START_TIME),
                 }
             self.send_payload(json.dumps(payload))
