@@ -143,10 +143,10 @@ cooldown_until = 0.0
 telegram_offset = None
 day_stop_notified = ""
 
-_open_cache = {"ts": 0.0, "data": {}}
-_profit_cache = {"ts": 0.0, "data": {}}
+_init_cache = {"ts": 0.0, "data": None, "failed_ts": 0.0}
 _pairs_cache = {"ts": 0.0, "pairs": []}
 _trend_cache = {}
+last_scan_info = {"checked": 0, "setups": 0, "no_setup": 0, "valid": 0, "best": "none", "at": "never"}
 
 
 # ---------------------------------------------------------------------------
@@ -446,64 +446,88 @@ def higher_timeframe(timeframe):
 # ---------------------------------------------------------------------------
 # Broker approval checks: availability and payout
 # ---------------------------------------------------------------------------
-def get_open_times():
-    if time.time() - _open_cache["ts"] < 60 and _open_cache["data"]:
-        return _open_cache["data"]
-    with api_lock:
-        if api is None:
-            raise RuntimeError("Not connected")
-        data = api.get_all_open_time()
+def get_binary_init():
+    """Binary/turbo init data, avoiding the digital endpoint that can hang.
+
+    The library's get_all_open_time() always calls the digital underlying
+    endpoint, and get_all_profit() can loop forever when init fails. This uses
+    get_all_init_v2(), which returns None after 30s, and caches failures so a
+    broken endpoint cannot stall every scan.
+    """
+    now = time.time()
+    if _init_cache["data"] is not None and now - _init_cache["ts"] < 60:
+        return _init_cache["data"]
+    if now - _init_cache["failed_ts"] < 60:
+        return None
+    try:
+        with api_lock:
+            if api is None:
+                raise RuntimeError("Not connected")
+            data = api.get_all_init_v2()
+    except Exception as exc:
+        log.warning("Binary init lookup failed: %s", exc)
+        _init_cache["failed_ts"] = now
+        return None
     if isinstance(data, dict):
-        _open_cache["data"] = data
-        _open_cache["ts"] = time.time()
-    return _open_cache["data"]
+        # v2 usually returns the direct payload; tolerate wrapped responses too.
+        if isinstance(data.get("result"), dict):
+            data = data["result"]
+        elif isinstance(data.get("msg"), dict):
+            data = data["msg"]
+        if not all(isinstance(data.get(kind), dict) for kind in ("binary", "turbo")):
+            log.warning("Binary init payload missing binary/turbo sections; keys=%s", list(data)[:12])
+            _init_cache["failed_ts"] = now
+            return None
+        _init_cache["data"] = data
+        _init_cache["ts"] = now
+        return data
+    log.warning("Binary init lookup returned no data")
+    _init_cache["failed_ts"] = now
+    return None
 
 
-def get_profit_table():
-    if time.time() - _profit_cache["ts"] < 300 and _profit_cache["data"]:
-        return _profit_cache["data"]
-    with api_lock:
-        if api is None:
-            raise RuntimeError("Not connected")
-        data = api.get_all_profit()
-    if isinstance(data, dict):
-        _profit_cache["data"] = data
-        _profit_cache["ts"] = time.time()
-    return _profit_cache["data"]
+def iter_actives(data, kinds):
+    for kind in kinds:
+        actives = (data.get(kind) or {}).get("actives") or {}
+        if isinstance(actives, dict):
+            for active in actives.values():
+                if isinstance(active, dict):
+                    yield kind, active
+
+
+def active_name(active):
+    return str(active.get("name", "")).split(".")[-1]
 
 
 def is_asset_available(asset):
-    """Check the actual contract type we intend to trade."""
-    try:
-        data = get_open_times()
-    except Exception as exc:
-        log.warning("Availability lookup failed for %s: %s", asset, exc)
-        return True  # let the broker decide; rejection is handled safely
+    """Check binary/turbo availability without touching the digital endpoint."""
+    if IQ_PRODUCT == "digital":
+        # Digital availability is deliberately fail-closed until its own
+        # underlying-list lookup is implemented without the hanging endpoint.
+        return False
+    data = get_binary_init()
     if not data:
-        return True
-
-    kinds = ("digital",) if IQ_PRODUCT == "digital" else ("binary", "turbo")
-    found = False
-    for kind in kinds:
-        node = (data.get(kind) or {}).get(asset)
-        if isinstance(node, dict):
-            found = True
-            if node.get("open"):
-                return True
-    return True if not found else False
+        return False
+    for _kind, active in iter_actives(data, ("binary", "turbo")):
+        if active_name(active) == asset and active.get("enabled") and not active.get("is_suspended"):
+            return True
+    return False
 
 
 def get_payout(asset):
     """Return payout fraction (0.85 = 85%) or None if unknown."""
     if IQ_PRODUCT == "digital":
         return None
-    try:
-        node = get_profit_table().get(asset)
-    except Exception:
+    data = get_binary_init()
+    if not data:
         return None
-    if not isinstance(node, dict):
-        return None
-    values = [node.get(k) for k in ("binary", "turbo") if isinstance(node.get(k), (int, float))]
+    values = []
+    for _kind, active in iter_actives(data, ("binary", "turbo")):
+        if active_name(active) != asset:
+            continue
+        commission = ((active.get("option") or {}).get("profit") or {}).get("commission")
+        if isinstance(commission, (int, float)):
+            values.append((100.0 - commission) / 100.0)
     return max(values) if values else None
 
 
@@ -641,8 +665,9 @@ def analyze(asset, timeframe, check_broker=True):
         rules.append({"id": "payout", "pass": payout_ok, "detail": f"{payout * 100:.0f}%"})
         valid = valid and payout_ok
     else:
-        payout_ok = True
-        rules.append({"id": "payout", "pass": True, "detail": "unknown (not blocked)"})
+        payout_ok = False
+        rules.append({"id": "payout", "pass": False, "detail": "unavailable (lookup required)"})
+        valid = False
 
     if check_broker:
         available = is_asset_available(asset)
@@ -986,10 +1011,12 @@ def process_pending():
 
 
 def scan_once():
-    global candidates
+    global candidates, last_scan_info
     pairs = get_pairs()
     log.info("Scanning %d pairs x %d timeframes", len(pairs), len(TIMEFRAMES))
     valid_seen = set()
+    checked = setup_count = valid_count = 0
+    best = None
 
     for asset in pairs:
         if stop_event.is_set():
@@ -1008,6 +1035,27 @@ def scan_once():
                 log.warning("Analysis error %s %s: %s", asset, timeframe, exc)
                 stop_event.wait(1)
                 continue
+
+            checked += 1
+            if setup:
+                setup_count += 1
+                if best is None or setup["score"] > best["score"]:
+                    best = setup
+                if setup["valid"]:
+                    valid_count += 1
+                    log.info(
+                        "VALID %s %s %s score=%.0f payout=%s",
+                        asset, fmt_tf(timeframe), setup["direction"],
+                        setup["score"], setup.get("payout"),
+                    )
+                else:
+                    log.info(
+                        "SETUP %s %s %s score=%.0f blocked=%s",
+                        asset, fmt_tf(timeframe), setup["direction"],
+                        setup["score"], "; ".join(setup["failed"][:3]) or "score",
+                    )
+            else:
+                log.debug("NO DIRECTION %s %s", asset, fmt_tf(timeframe))
 
             if setup and setup["valid"]:
                 valid_seen.add(key)
@@ -1035,6 +1083,21 @@ def scan_once():
     for key in list(candidates):
         if key not in valid_seen:
             candidates.pop(key, None)
+
+    best_text = "none"
+    if best:
+        best_text = (
+            f"{best['asset']} {best['direction']} {best['score']:.0f} "
+            f"({', '.join(best['failed'][:2]) or 'valid'})"
+        )
+    last_scan_info = {
+        "checked": checked,
+        "setups": setup_count,
+        "no_setup": checked - setup_count,
+        "valid": valid_count,
+        "best": best_text,
+        "at": utc_now(),
+    }
 
 
 def scanner_loop():
@@ -1107,6 +1170,10 @@ def status_text():
         f"Min payout: {MIN_PAYOUT * 100:.0f}% | Prep: {PREPARE_SECONDS}s\n"
         f"Pairs: {len(get_pairs())} | TF: {','.join(fmt_tf(t) for t in TIMEFRAMES)}\n"
         f"Pending: {pending} | Open: {open_count}\n"
+        f"Scan: checked={last_scan_info['checked']} setups={last_scan_info['setups']} "
+        f"no-direction/data={last_scan_info['no_setup']} valid={last_scan_info['valid']}\n"
+        f"Best: {last_scan_info['best']}\n"
+        f"Binary init: {'ready' if _init_cache['data'] is not None else 'not verified'}\n"
         f"Risk: {'OK' if risk_ok else reason}\n"
         f"Uptime: {int((time.time() - START_TIME) // 60)} min"
     )
@@ -1201,6 +1268,9 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "auto_trade_demo": AUTO_TRADE_DEMO,
                     "pending": pending_signal is not None,
                     "open_trades": len(open_trades),
+                    "last_scan": last_scan_info,
+                    "binary_init_cached": _init_cache["data"] is not None,
+                    "binary_init_failed_at": _init_cache["failed_ts"] or None,
                     "uptime_seconds": int(time.time() - START_TIME),
                 }
             self.send_payload(json.dumps(payload))
@@ -1224,16 +1294,16 @@ def get_pairs():
         return [p.strip().upper() for p in IQ_PAIRS_RAW.split(",") if p.strip()]
     if time.time() - _pairs_cache["ts"] > 300 or not _pairs_cache["pairs"]:
         try:
-            data = get_open_times()
+            data = get_binary_init() or {}
             pairs = set()
-            for kind in ("binary", "turbo", "digital"):
-                for name, node in (data.get(kind) or {}).items():
-                    if not isinstance(node, dict) or not node.get("open"):
-                        continue
-                    if not INCLUDE_OTC and name.endswith("-OTC"):
-                        continue
-                    if re.fullmatch(r"[A-Z]{6}(-OTC)?", name):
-                        pairs.add(name)
+            for _kind, active in iter_actives(data, ("binary", "turbo")):
+                name = active_name(active)
+                if not re.fullmatch(r"[A-Z]{6}(-OTC)?", name):
+                    continue
+                if not INCLUDE_OTC and name.endswith("-OTC"):
+                    continue
+                if active.get("enabled") and not active.get("is_suspended"):
+                    pairs.add(name)
             result = sorted(pairs)
             if MAX_PAIRS > 0:
                 result = result[:MAX_PAIRS]
