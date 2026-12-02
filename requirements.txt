@@ -1,3 +1,2 @@
 iqoption==6.8.9.1
 requests>=2.31.0,<3
-websocket-client>=1.6.0,<2
