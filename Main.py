@@ -41,8 +41,10 @@ import requests
 
 try:
     from iqoptionapi.stable_api import IQ_Option
+    import iqoptionapi.constants as IQ_CONSTANTS
 except Exception:
     IQ_Option = None
+    IQ_CONSTANTS = None
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +146,7 @@ telegram_offset = None
 day_stop_notified = ""
 
 _init_cache = {"ts": 0.0, "data": None, "failed_ts": 0.0}
+_active_ids_by_symbol = {}
 _pairs_cache = {"ts": 0.0, "pairs": []}
 _trend_cache = {}
 last_scan_info = {"checked": 0, "setups": 0, "no_setup": 0, "valid": 0, "best": "none", "at": "never"}
@@ -464,6 +467,8 @@ def binary_init_summary(data):
             records = [a for a in actives.values()
                        if isinstance(a, dict) and active_name(a) == asset]
             matching[asset] = [{
+                "broker_name": broker_active_name(a),
+                "active_id": next((str(active_id) for active_id, row in actives.items() if row is a), None),
                 "enabled": a.get("enabled"),
                 "suspended": a.get("is_suspended"),
                 "commission": (((a.get("option") or {}).get("profit") or {}).get("commission")),
@@ -506,7 +511,13 @@ def get_binary_init():
             log.warning("Binary init payload missing binary/turbo sections; keys=%s", list(data)[:12])
             _init_cache["failed_ts"] = now
             return None
-        last_init_summary = {"state": "received", **binary_init_summary(data)}
+        registered = register_active_aliases(data) or {}
+        last_init_summary = {
+            "state": "received",
+            **binary_init_summary(data),
+            "registered_alias_count": len(registered),
+            "registered_sample": dict(list(registered.items())[:12]),
+        }
         log.info("Binary init received: %s", json.dumps(last_init_summary, separators=(",", ":")))
         _init_cache["data"] = data
         _init_cache["ts"] = now
@@ -526,8 +537,45 @@ def iter_actives(data, kinds):
                     yield kind, active
 
 
+def broker_active_name(active):
+    """Exact symbol label supplied by IQ Option, without any namespace prefix."""
+    return str(active.get("name", "")).split(".")[-1].strip()
+
+
 def active_name(active):
-    return str(active.get("name", "")).split(".")[-1]
+    """Logical pair alias. New IQ Option initialization labels forex as EURUSD-op."""
+    name = broker_active_name(active)
+    return name[:-3] if name.lower().endswith("-op") else name
+
+
+def register_active_aliases(data):
+    """Map broker active IDs to exact and logical names for candles and orders."""
+    if IQ_CONSTANTS is None or not isinstance(getattr(IQ_CONSTANTS, "ACTIVES", None), dict):
+        return
+    registered = {}
+    for kind in ("binary", "turbo"):
+        section = data.get(kind) or {}
+        actives = section.get("actives") or {}
+        if not isinstance(actives, dict):
+            continue
+        for active_id, active in actives.items():
+            if not isinstance(active, dict):
+                continue
+            exact = broker_active_name(active)
+            logical = active_name(active)
+            try:
+                numeric_id = int(active_id)
+            except (TypeError, ValueError):
+                continue
+            if not exact or not active.get("enabled") or active.get("is_suspended"):
+                continue
+            IQ_CONSTANTS.ACTIVES[exact] = numeric_id
+            # Use the ID from the actual broker initialization for configured
+            # aliases, rather than the library's possibly stale legacy table.
+            IQ_CONSTANTS.ACTIVES[logical] = numeric_id
+            registered[logical] = {"broker_name": exact, "active_id": numeric_id, "kind": kind}
+    _active_ids_by_symbol.update(registered)
+    return registered
 
 
 def is_asset_available(asset):
