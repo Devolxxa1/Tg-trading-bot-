@@ -31,6 +31,7 @@ Render start command: python Main.py
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -82,7 +83,8 @@ AUTO_TRADE_DEMO = env_bool("AUTO_TRADE_DEMO", True)
 MIN_CONFIDENCE = env_float("MIN_CONFIDENCE", 80.0)
 MIN_PAYOUT = env_float("MIN_PAYOUT", 0.80)  # 0.80 = 80% payout; binary only
 PREPARE_SECONDS = env_int("PREPARE_SECONDS", 60)
-STAKE_AMOUNT = env_float("STAKE_AMOUNT", 1.0)
+MAX_STAKE_AMOUNT = max(0.01, env_float("MAX_STAKE_AMOUNT", 5.0))
+STAKE_AMOUNT = max(0.01, min(env_float("STAKE_AMOUNT", 1.0), MAX_STAKE_AMOUNT))
 EXPIRY_RAW = os.getenv("EXPIRY_MINUTES", "auto").strip().lower()
 
 MAX_OPEN_TRADES = env_int("MAX_OPEN_TRADES", 1)
@@ -136,6 +138,7 @@ file_lock = threading.Lock()
 
 api = None
 iq_connected = False
+current_stake = STAKE_AMOUNT
 pending_signal = None       # only ONE pending setup at a time
 open_trades = {}            # order_id -> trade
 cooldowns = {}              # key -> epoch
@@ -953,10 +956,12 @@ def track_trade(trade):
 
 def execute_trade(setup):
     global cooldown_until
+    with state_lock:
+        stake_amount = current_stake
     trade_id = new_trade_id()
     try:
         check, order_id = place_order(
-            setup["asset"], setup["direction"], STAKE_AMOUNT, setup["expiry_minutes"]
+            setup["asset"], setup["direction"], stake_amount, setup["expiry_minutes"]
         )
     except Exception as exc:
         check, order_id = False, str(exc)
@@ -971,6 +976,7 @@ def execute_trade(setup):
             "asset": setup["asset"],
             "direction": setup["direction"],
             "score": setup["score"],
+            "stake": stake_amount,
             "reason": reason,
         })
         cooldowns[f"{setup['asset']}:{setup['timeframe']}"] = time.time() + COOLDOWN_SECONDS
@@ -988,7 +994,7 @@ def execute_trade(setup):
         "direction": setup["direction"],
         "timeframe": setup["timeframe"],
         "score": setup["score"],
-        "stake": STAKE_AMOUNT,
+        "stake": stake_amount,
         "expiry_minutes": setup["expiry_minutes"],
         "opened_at": utc_now(),
     }
@@ -1000,7 +1006,7 @@ def execute_trade(setup):
     tg_send(
         f"🤖 DEMO TRADE PLACED\n"
         f"{setup['asset']} {setup['direction'].upper()} | {fmt_tf(setup['timeframe'])}\n"
-        f"Stake: ${STAKE_AMOUNT:.2f} | Expiry: {setup['expiry_minutes']}m\n"
+        f"Stake: ${stake_amount:.2f} | Expiry: {setup['expiry_minutes']}m\n"
         f"Score: {setup['score']}/100 | Order: {order_id}\n"
         f"Balance: {IQ_BALANCE} (demo)"
     )
@@ -1241,12 +1247,14 @@ def status_text():
     with state_lock:
         pending = pending_signal is not None
         open_count = len(open_trades)
+        stake_snapshot = current_stake
     risk_ok, reason = risk_status()
     return (
         f"🤖 BOT STATUS\n"
         f"Broker: {BROKER} | Product: {IQ_PRODUCT}\n"
         f"IQ connected: {iq_connected} | Balance: {IQ_BALANCE}\n"
         f"Auto demo: {AUTO_TRADE_DEMO} | Min score: {MIN_CONFIDENCE:.0f}\n"
+        f"Stake: ${stake_snapshot:.2f} / max ${MAX_STAKE_AMOUNT:.2f} USD demo\n"
         f"Min payout: {MIN_PAYOUT * 100:.0f}% | Prep: {PREPARE_SECONDS}s\n"
         f"Pairs: {len(get_pairs())} | TF: {','.join(fmt_tf(t) for t in TIMEFRAMES)}\n"
         f"Pending: {pending} | Open: {open_count}\n"
@@ -1285,12 +1293,49 @@ def manual_signal():
 
 
 def handle_command(text):
+    global current_stake
     command = text.split()[0].lower().split("@")[0]
     if command in ("/start", "/help"):
         tg_send(
             "Commands:\n/status - config and risk state\n/stats - measured demo results\n"
-            "/signal - best setup now (manual only)\n/help - this message"
+            "/signal - best setup now (manual only)\n"
+            "/stake - show current demo stake\n/stake <USD> - set stake for future trades (capped)\n"
+            "/stake reset - restore STAKE_AMOUNT\n/help - this message"
         )
+    elif command == "/stake":
+        if not TELEGRAM_CHAT_ID:
+            tg_send("Stake changes disabled: set TELEGRAM_CHAT_ID to restrict commands to your chat.")
+            return
+        args = text.split()[1:]
+        if not args:
+            with state_lock:
+                stake_snapshot = current_stake
+            tg_send(f"Current demo stake: ${stake_snapshot:.2f} USD (maximum ${MAX_STAKE_AMOUNT:.2f}).")
+            return
+        if len(args) != 1:
+            tg_send("Usage: /stake or /stake <USD amount> or /stake reset")
+            return
+        if args[0].lower() == "reset":
+            with state_lock:
+                current_stake = STAKE_AMOUNT
+                stake_snapshot = current_stake
+            tg_send(f"Demo stake reset to ${stake_snapshot:.2f} USD for future trades.")
+            return
+        try:
+            requested = float(args[0].replace("$", ""))
+        except ValueError:
+            tg_send("Invalid amount. Example: /stake 2")
+            return
+        if not math.isfinite(requested) or requested <= 0:
+            tg_send("Stake must be a positive finite USD amount.")
+            return
+        if requested > MAX_STAKE_AMOUNT:
+            tg_send(f"Stake unchanged: maximum is ${MAX_STAKE_AMOUNT:.2f} USD. Update MAX_STAKE_AMOUNT in service settings to raise the cap.")
+            return
+        with state_lock:
+            current_stake = requested
+        log.info("Demo stake changed by authorized Telegram command to $%.2f", requested)
+        tg_send(f"Demo stake set to ${requested:.2f} USD for future trades only. Open trades are unchanged.")
     elif command == "/status":
         tg_send(status_text())
     elif command == "/stats":
