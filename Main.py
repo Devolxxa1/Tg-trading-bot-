@@ -11,7 +11,8 @@ What changed from the old signal spammer
 ----------------------------------------
 - Strategy rules contribute to a weighted score; MIN_CONFIDENCE is the
   controlling strategy threshold, rather than a second hidden technical gate.
-- Broker contract availability AND payout are checked BEFORE the prep alert.
+- Broker availability and payout checks are optional PRACTICE-mode vetoes; they
+  can be explicitly disabled, while broker-side rejection still applies.
 - A setup must survive two independent scans before you are alerted.
 - Only one pending setup at a time, plus a global cooldown between alerts.
 - Daily trade/loss limits and a cooldown after a loss. Fixed stake, no martingale.
@@ -80,11 +81,16 @@ IQ_BALANCE = os.getenv("IQ_BALANCE", "PRACTICE").strip().upper()
 IQ_PRODUCT = os.getenv("IQ_PRODUCT", "binary").strip().lower()  # binary | digital
 
 AUTO_TRADE_DEMO = env_bool("AUTO_TRADE_DEMO", True)
-MIN_CONFIDENCE = env_float("MIN_CONFIDENCE", 80.0)
-MIN_PAYOUT = env_float("MIN_PAYOUT", 0.80)  # 0.80 = 80% payout; binary only
+MIN_CONFIDENCE = env_float("MIN_CONFIDENCE", 80.0)  # strategy points, 0-100
+MIN_PAYOUT = env_float("MIN_PAYOUT", 0.80)  # used only when REQUIRE_PAYOUT=true
+REQUIRE_PAYOUT = env_bool("REQUIRE_PAYOUT", False)
+REQUIRE_ASSET_AVAILABILITY = env_bool("REQUIRE_ASSET_AVAILABILITY", False)
 PREPARE_SECONDS = env_int("PREPARE_SECONDS", 60)
-MAX_STAKE_AMOUNT = max(0.01, env_float("MAX_STAKE_AMOUNT", 5.0))
-STAKE_AMOUNT = max(0.01, min(env_float("STAKE_AMOUNT", 1.0), MAX_STAKE_AMOUNT))
+# Set MAX_STAKE_AMOUNT=0 for no bot-side cap; the broker/account may still reject the order.
+MAX_STAKE_AMOUNT = max(0.0, env_float("MAX_STAKE_AMOUNT", 0.0))
+STAKE_AMOUNT = max(0.01, env_float("STAKE_AMOUNT", 1.0))
+if MAX_STAKE_AMOUNT > 0:
+    STAKE_AMOUNT = min(STAKE_AMOUNT, MAX_STAKE_AMOUNT)
 EXPIRY_RAW = os.getenv("EXPIRY_MINUTES", "auto").strip().lower()
 
 MAX_OPEN_TRADES = env_int("MAX_OPEN_TRADES", 1)
@@ -139,6 +145,7 @@ file_lock = threading.Lock()
 api = None
 iq_connected = False
 current_stake = STAKE_AMOUNT
+current_min_confidence = MIN_CONFIDENCE
 pending_signal = None       # only ONE pending setup at a time
 open_trades = {}            # order_id -> trade
 cooldowns = {}              # key -> epoch
@@ -736,26 +743,30 @@ def analyze(asset, timeframe, check_broker=True):
     )
 
     score = min(score, 100)
-    # MIN_CONFIDENCE is the single strategy-quality gate. Technical conditions
-    # above contribute points (including partial credit); they do not also act
-    # as hidden all-or-nothing gates. Broker availability, payout, session, and
-    # account risk checks below remain hard safety vetoes.
-    valid = score >= MIN_CONFIDENCE
+    # MIN_CONFIDENCE is the single technical-score threshold. Optional broker
+    # vetoes are independently configurable for the user's PRACTICE-only runs.
+    valid = score >= current_min_confidence
 
     payout = get_payout(asset)
-    if payout is not None:
-        payout_ok = payout >= MIN_PAYOUT
-        rules.append({"id": "payout", "pass": payout_ok, "detail": f"{payout * 100:.0f}%"})
-        valid = valid and payout_ok
+    if REQUIRE_PAYOUT:
+        if payout is not None:
+            payout_ok = payout >= MIN_PAYOUT
+            rules.append({"id": "payout", "pass": payout_ok, "detail": f"{payout * 100:.0f}%"})
+            valid = valid and payout_ok
+        else:
+            rules.append({"id": "payout", "pass": False, "detail": "unavailable (required)"})
+            valid = False
     else:
-        payout_ok = False
-        rules.append({"id": "payout", "pass": False, "detail": "unavailable (lookup required)"})
-        valid = False
+        payout_text = f"observed {payout * 100:.0f}%" if payout is not None else "unknown"
+        rules.append({"id": "payout", "pass": True, "detail": f"bypassed; {payout_text}"})
 
     if check_broker:
         available = is_asset_available(asset)
-        rules.append({"id": "broker_open", "pass": available, "detail": IQ_PRODUCT})
-        valid = valid and available
+        if REQUIRE_ASSET_AVAILABILITY:
+            rules.append({"id": "broker_open", "pass": available, "detail": IQ_PRODUCT})
+            valid = valid and available
+        else:
+            rules.append({"id": "broker_open", "pass": True, "detail": f"bypassed; reported_available={available}"})
 
         sess = session_open()
         rules.append({"id": "session", "pass": sess, "detail": f"UTC hour {datetime.now(timezone.utc).hour}"})
@@ -1248,13 +1259,16 @@ def status_text():
         pending = pending_signal is not None
         open_count = len(open_trades)
         stake_snapshot = current_stake
+        confidence_snapshot = current_min_confidence
     risk_ok, reason = risk_status()
     return (
         f"🤖 BOT STATUS\n"
         f"Broker: {BROKER} | Product: {IQ_PRODUCT}\n"
         f"IQ connected: {iq_connected} | Balance: {IQ_BALANCE}\n"
-        f"Auto demo: {AUTO_TRADE_DEMO} | Min score: {MIN_CONFIDENCE:.0f}\n"
-        f"Stake: ${stake_snapshot:.2f} / max ${MAX_STAKE_AMOUNT:.2f} USD demo\n"
+        f"Auto demo: {AUTO_TRADE_DEMO} | Min score: {confidence_snapshot:.1f}/100\n"
+        f"Stake: ${stake_snapshot:.2f} USD demo | cap: "
+        f"${MAX_STAKE_AMOUNT:.2f} (0=uncapped)\n"
+        f"Require payout/asset: {REQUIRE_PAYOUT}/{REQUIRE_ASSET_AVAILABILITY}\n"
         f"Min payout: {MIN_PAYOUT * 100:.0f}% | Prep: {PREPARE_SECONDS}s\n"
         f"Pairs: {len(get_pairs())} | TF: {','.join(fmt_tf(t) for t in TIMEFRAMES)}\n"
         f"Pending: {pending} | Open: {open_count}\n"
@@ -1293,15 +1307,41 @@ def manual_signal():
 
 
 def handle_command(text):
-    global current_stake
+    global current_stake, current_min_confidence
     command = text.split()[0].lower().split("@")[0]
     if command in ("/start", "/help"):
         tg_send(
             "Commands:\n/status - config and risk state\n/stats - measured demo results\n"
             "/signal - best setup now (manual only)\n"
-            "/stake - show current demo stake\n/stake <USD> - set stake for future trades (capped)\n"
+            "/stake - show current demo stake\n/stake <USD> - set stake for future trades\n"
+            "/confidence - show score threshold\n/confidence <0-100> - set threshold now\n"
             "/stake reset - restore STAKE_AMOUNT\n/help - this message"
         )
+    elif command == "/confidence":
+        if not TELEGRAM_CHAT_ID:
+            tg_send("Confidence changes disabled: set TELEGRAM_CHAT_ID to restrict commands to your chat.")
+            return
+        args = text.split()[1:]
+        if not args:
+            with state_lock:
+                threshold = current_min_confidence
+            tg_send(f"Current minimum strategy score: {threshold:g}/100.")
+            return
+        if len(args) != 1:
+            tg_send("Usage: /confidence or /confidence <0-100>")
+            return
+        try:
+            threshold = float(args[0])
+        except ValueError:
+            tg_send("Invalid threshold. Use a number from 0 to 100, e.g. /confidence 40")
+            return
+        if not math.isfinite(threshold) or not 0 <= threshold <= 100:
+            tg_send("Threshold must be a finite number from 0 to 100.")
+            return
+        with state_lock:
+            current_min_confidence = threshold
+        log.info("Minimum strategy score changed by authorized Telegram command to %.1f", threshold)
+        tg_send(f"Minimum strategy score set to {threshold:g}/100. This affects future scans; broker/account risk limits remain.")
     elif command == "/stake":
         if not TELEGRAM_CHAT_ID:
             tg_send("Stake changes disabled: set TELEGRAM_CHAT_ID to restrict commands to your chat.")
@@ -1310,7 +1350,8 @@ def handle_command(text):
         if not args:
             with state_lock:
                 stake_snapshot = current_stake
-            tg_send(f"Current demo stake: ${stake_snapshot:.2f} USD (maximum ${MAX_STAKE_AMOUNT:.2f}).")
+            cap_text = f"maximum ${MAX_STAKE_AMOUNT:.2f}" if MAX_STAKE_AMOUNT > 0 else "no bot-side maximum (broker/account limits still apply)"
+            tg_send(f"Current demo stake: ${stake_snapshot:.2f} USD ({cap_text}).")
             return
         if len(args) != 1:
             tg_send("Usage: /stake or /stake <USD amount> or /stake reset")
@@ -1329,8 +1370,8 @@ def handle_command(text):
         if not math.isfinite(requested) or requested <= 0:
             tg_send("Stake must be a positive finite USD amount.")
             return
-        if requested > MAX_STAKE_AMOUNT:
-            tg_send(f"Stake unchanged: maximum is ${MAX_STAKE_AMOUNT:.2f} USD. Update MAX_STAKE_AMOUNT in service settings to raise the cap.")
+        if MAX_STAKE_AMOUNT > 0 and requested > MAX_STAKE_AMOUNT:
+            tg_send(f"Stake unchanged: maximum is ${MAX_STAKE_AMOUNT:.2f} USD.")
             return
         with state_lock:
             current_stake = requested
@@ -1444,9 +1485,11 @@ def get_pairs():
 def main():
     log.info(
         "CONFIG: BROKER=%s PRODUCT=%s BALANCE=%s AUTO_DEMO=%s MIN_SCORE=%s "
-        "MIN_PAYOUT=%s PREP=%ss MAX_TRADES_DAY=%s MAX_LOSSES_DAY=%s",
+        "REQUIRE_PAYOUT=%s REQUIRE_ASSET=%s MIN_PAYOUT=%s PREP=%ss STAKE=%s "
+        "STAKE_CAP=%s MAX_TRADES_DAY=%s MAX_LOSSES_DAY=%s",
         BROKER, IQ_PRODUCT, IQ_BALANCE, AUTO_TRADE_DEMO, MIN_CONFIDENCE,
-        MIN_PAYOUT, PREPARE_SECONDS, MAX_TRADES_PER_DAY, MAX_LOSSES_PER_DAY,
+        REQUIRE_PAYOUT, REQUIRE_ASSET_AVAILABILITY, MIN_PAYOUT, PREPARE_SECONDS,
+        STAKE_AMOUNT, MAX_STAKE_AMOUNT, MAX_TRADES_PER_DAY, MAX_LOSSES_PER_DAY,
     )
 
     if BROKER != "iqoption":
@@ -1477,9 +1520,10 @@ def main():
         return
 
     tg_send(
-        f"🚀 Strict options bot started\n"
+        f"🚀 Options demo bot started\n"
         f"Balance: {IQ_BALANCE} | Product: {IQ_PRODUCT}\n"
-        f"Gate: score {MIN_CONFIDENCE:.0f}+ | Payout {MIN_PAYOUT * 100:.0f}%+\n"
+        f"Gate: score {current_min_confidence:g}+ / 100 | Payout required={REQUIRE_PAYOUT} | Asset required={REQUIRE_ASSET_AVAILABILITY}\n"
+        f"Stake: ${current_stake:.2f} USD | bot cap: {'none' if MAX_STAKE_AMOUNT == 0 else f'${MAX_STAKE_AMOUNT:.2f}'}\n"
         f"Limits: {MAX_TRADES_PER_DAY} trades/day, stop after {MAX_LOSSES_PER_DAY} losses\n"
         f"Pairs: {len(get_pairs())} | TF: {','.join(fmt_tf(t) for t in TIMEFRAMES)}"
     )
