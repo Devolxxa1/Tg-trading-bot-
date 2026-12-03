@@ -4,12 +4,13 @@ Options Trading Bot - IQ Option first, Pocket Option adapter later
 
 Built around a strict options pipeline, not a signal spammer:
 
-    READ -> ANALYSE -> HARD GATE -> CONFIRM -> PREPARE -> RECHECK -> EXECUTE
+    READ -> ANALYSE -> SCORE THRESHOLD -> CONFIRM -> PREPARE -> RECHECK -> EXECUTE
          -> TRACK -> JOURNAL -> LEARN
 
 What changed from the old signal spammer
 ----------------------------------------
-- A setup must pass a HARD RULE GATE, not just a loose score.
+- Strategy rules contribute to a weighted score; MIN_CONFIDENCE is the
+  controlling strategy threshold, rather than a second hidden technical gate.
 - Broker contract availability AND payout are checked BEFORE the prep alert.
 - A setup must survive two independent scans before you are alerted.
 - Only one pending setup at a time, plus a global cooldown between alerts.
@@ -686,11 +687,10 @@ def analyze(asset, timeframe, check_broker=True):
     score = 0
     rules = []
 
-    def rule(rule_id, passed, points, detail):
+    def rule(rule_id, passed, points, detail, partial_points=0):
         nonlocal score
         rules.append({"id": rule_id, "pass": bool(passed), "detail": detail})
-        if passed:
-            score += points
+        score += points if passed else partial_points
 
     stack_ok = (e9 > e21 > e50) if direction == "call" else (e9 < e21 < e50)
     rule("ema_structure", stack_ok, 25, f"EMA9={e9:.5f} EMA21={e21:.5f} EMA50={e50:.5f}")
@@ -707,7 +707,7 @@ def analyze(asset, timeframe, check_broker=True):
     else:
         rsi_ok = 32 <= r <= 50 and r < r_prev
         rsi_soft = 28 < r < 50
-    rule("rsi_momentum", rsi_ok, 15 if rsi_ok else 8 if rsi_soft else 0, f"RSI={r:.1f} prev={r_prev:.1f}")
+    rule("rsi_momentum", rsi_ok, 15, f"RSI={r:.1f} prev={r_prev:.1f}", partial_points=8 if rsi_soft else 0)
 
     last = candles[-1]
     if direction == "call":
@@ -718,8 +718,9 @@ def analyze(asset, timeframe, check_broker=True):
     rule(
         "pullback_trigger",
         pullback and trigger,
-        15 if pullback and trigger else 8 if pullback else 0,
+        15,
         f"pullback={pullback} trigger={trigger}",
+        partial_points=8 if pullback else 0,
     )
 
     distance = abs(close - e21)
@@ -732,11 +733,11 @@ def analyze(asset, timeframe, check_broker=True):
     )
 
     score = min(score, 100)
-    hard_gate = (
-        stack_ok and htf_ok and adx_value >= ADX_MIN and rsi_ok
-        and pullback and trigger and not_extended
-    )
-    valid = hard_gate and score >= MIN_CONFIDENCE
+    # MIN_CONFIDENCE is the single strategy-quality gate. Technical conditions
+    # above contribute points (including partial credit); they do not also act
+    # as hidden all-or-nothing gates. Broker availability, payout, session, and
+    # account risk checks below remain hard safety vetoes.
+    valid = score >= MIN_CONFIDENCE
 
     payout = get_payout(asset)
     if payout is not None:
