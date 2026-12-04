@@ -182,6 +182,12 @@ TIMEFRAMES = [
 ]
 if not TIMEFRAMES:
     TIMEFRAMES = [60, 300, 900, 3600]
+# Always keep 1m and 2m scanning enabled, even if the host env lists longer intervals.
+TIMEFRAMES = list(dict.fromkeys(TIMEFRAMES))
+for required_tf in (60, 120):
+    if required_tf not in TIMEFRAMES:
+        TIMEFRAMES.append(required_tf)
+TIMEFRAMES.sort()
 MAX_PAIRS = env_int("MAX_PAIRS", 0)
 INCLUDE_OTC = env_bool("INCLUDE_OTC", False)
 
