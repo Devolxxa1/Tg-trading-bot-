@@ -23,8 +23,8 @@ What changed from the old signal spammer
 
 Safety
 ------
-- AUTO_TRADE_DEMO=true refuses to start unless IQ_BALANCE=PRACTICE.
-- No real-money fallback, no doubling, no recovery trades.
+- Automatic trading is off real balances by default; explicit AUTO_TRADE_REAL is required.
+- No bot-side stake cap is set; the broker may enforce its own limits. No doubling or recovery trades.
 - A score is a strategy score, not a guaranteed probability of winning.
 
 Candidate start command: python Main_binary.py (not broker-validated)
@@ -133,17 +133,19 @@ IQ_PASSWORD = os.getenv("IQ_PASSWORD", "")
 IQ_BALANCE = os.getenv("IQ_BALANCE", "PRACTICE").strip().upper()
 IQ_PRODUCT = "binary"  # fixed: this build does not offer Blitz or Digital
 
-AUTO_TRADE_DEMO = env_bool("AUTO_TRADE_DEMO", True)
-MIN_CONFIDENCE = env_float("MIN_CONFIDENCE", 80.0)  # strategy points, 0-100
+AUTO_TRADE_REAL = env_bool("AUTO_TRADE_REAL", False)
+AUTO_TRADE_DEMO = env_bool("AUTO_TRADE_DEMO", not AUTO_TRADE_REAL)
+AUTO_TRADE = AUTO_TRADE_DEMO or AUTO_TRADE_REAL
+ACCOUNT_MODE_LABEL = "REAL" if AUTO_TRADE_REAL else ("PRACTICE" if AUTO_TRADE_DEMO else "SIGNAL-ONLY")
+MIN_CONFIDENCE = 60.0  # strategy points, 0-100; change via Telegram /confidence
 MIN_PAYOUT = env_float("MIN_PAYOUT", 0.80)  # used only when REQUIRE_PAYOUT=true
 REQUIRE_PAYOUT = env_bool("REQUIRE_PAYOUT", False)
 REQUIRE_ASSET_AVAILABILITY = True  # binary contract must be confirmed open before order
 PREPARE_SECONDS = env_int("PREPARE_SECONDS", 60)
-# Set MAX_STAKE_AMOUNT=0 for no bot-side cap; the broker/account may still reject the order.
-MAX_STAKE_AMOUNT = max(0.0, env_float("MAX_STAKE_AMOUNT", 0.0))
+# No bot-side stake cap: Telegram /stake accepts any positive finite amount.
+# The broker may enforce its own minimum/maximum and reject an amount.
+MAX_STAKE_AMOUNT = 0.0
 STAKE_AMOUNT = max(0.01, env_float("STAKE_AMOUNT", 1.0))
-if MAX_STAKE_AMOUNT > 0:
-    STAKE_AMOUNT = min(STAKE_AMOUNT, MAX_STAKE_AMOUNT)
 EXPIRY_RAW = os.getenv("EXPIRY_MINUTES", "auto").strip().lower()
 
 MAX_OPEN_TRADES = env_int("MAX_OPEN_TRADES", 1)
@@ -709,7 +711,7 @@ def notify_day_stop_once(reason):
     key = today_key()
     if day_stop_notified != key:
         day_stop_notified = key
-        tg_send(f"🛑 TRADING PAUSED FOR TODAY\n{reason}\nNo more demo entries until tomorrow (UTC).")
+        tg_send(f"🛑 TRADING PAUSED FOR TODAY\n{reason}\nNo more entries until tomorrow (UTC).")
 
 
 # ---------------------------------------------------------------------------
@@ -1043,11 +1045,11 @@ def execute_trade(setup):
     cooldown_until = time.time() + TRADE_COOLDOWN_SECONDS
 
     tg_send(
-        f"🤖 DEMO TRADE PLACED\n"
+        f"🤖 TRADE PLACED | {ACCOUNT_MODE_LABEL}\n"
         f"{setup['asset']} {setup['direction'].upper()} | {fmt_tf(setup['timeframe'])}\n"
         f"Stake: ${stake_amount:.2f} | Expiry: {setup['expiry_minutes']}m\n"
         f"Score: {setup['score']}/100 | Order: {order_id}\n"
-        f"Balance: {IQ_BALANCE} (demo)"
+        f"Balance: {IQ_BALANCE} ({ACCOUNT_MODE_LABEL})"
     )
     threading.Thread(target=track_trade, args=(trade,), daemon=True).start()
     return True
@@ -1129,7 +1131,7 @@ def process_pending():
         notify_day_stop_once(reason)
         return
 
-    if AUTO_TRADE_DEMO:
+    if AUTO_TRADE:
         execute_trade(fresh)
     else:
         tg_send(f"🟢 ENTRY NOW (signal-only)\n{label}\nExpiry: {fresh['expiry_minutes']}m")
@@ -1267,12 +1269,12 @@ def stats_text():
     today = today_stats()
     if not stats["closed"]:
         return (
-            "📊 No closed demo trades yet.\n"
+            "📊 No closed trades recorded yet.\n"
             f"Today: {today['trades']} trades, {today['losses']} losses.\n"
             "Let the strict gate collect evidence before changing anything."
         )
     return (
-        "📊 MEASURED DEMO RESULTS\n"
+        f"📊 MEASURED {ACCOUNT_MODE_LABEL} RESULTS\n"
         f"Closed: {stats['closed']} | W {stats['wins']} / L {stats['losses']} / T {stats['ties']}\n"
         f"Win rate: {stats['win_rate']}%\n"
         f"Net: ${stats['net_profit']:.2f} | Expectancy: ${stats['expectancy']}/trade\n"
@@ -1293,8 +1295,8 @@ def status_text():
         f"🤖 BOT STATUS\n"
         f"Broker: {BROKER} | Product: {IQ_PRODUCT}\n"
         f"IQ connected: {iq_connected} | Balance: {IQ_BALANCE}\n"
-        f"Auto demo: {AUTO_TRADE_DEMO} | Min score: {confidence_snapshot:.1f}/100\n"
-        f"Stake: ${stake_snapshot:.2f} USD demo | cap: "
+        f"Mode: {ACCOUNT_MODE_LABEL} | Auto trade: {AUTO_TRADE} | Min score: {confidence_snapshot:.1f}/100\n"
+        f"Stake: ${stake_snapshot:.2f} USD | cap: "
         f"${MAX_STAKE_AMOUNT:.2f} (0=uncapped)\n"
         f"Require payout/asset: {REQUIRE_PAYOUT}/{REQUIRE_ASSET_AVAILABILITY}\n"
         f"Min payout: {MIN_PAYOUT * 100:.0f}% | Prep: {PREPARE_SECONDS}s\n"
@@ -1339,9 +1341,9 @@ def handle_command(text):
     command = text.split()[0].lower().split("@")[0]
     if command in ("/start", "/help"):
         tg_send(
-            "Commands:\n/status - config and risk state\n/stats - measured demo results\n"
+            "Commands:\n/status - config and risk state\n/stats - measured results\n"
             "/signal - best setup now (manual only)\n"
-            "/stake - show current demo stake\n/stake <USD> - set stake for future trades\n"
+            "/stake - show current stake\n/stake <USD> - set stake for future trades\n"
             "/confidence - show score threshold\n/confidence <0-100> - set threshold now\n"
             "/stake reset - restore STAKE_AMOUNT\n/help - this message"
         )
@@ -1379,7 +1381,7 @@ def handle_command(text):
             with state_lock:
                 stake_snapshot = current_stake
             cap_text = f"maximum ${MAX_STAKE_AMOUNT:.2f}" if MAX_STAKE_AMOUNT > 0 else "no bot-side maximum (broker/account limits still apply)"
-            tg_send(f"Current demo stake: ${stake_snapshot:.2f} USD ({cap_text}).")
+            tg_send(f"Current {ACCOUNT_MODE_LABEL} stake: ${stake_snapshot:.2f} USD ({cap_text}).")
             return
         if len(args) != 1:
             tg_send("Usage: /stake or /stake <USD amount> or /stake reset")
@@ -1388,7 +1390,7 @@ def handle_command(text):
             with state_lock:
                 current_stake = STAKE_AMOUNT
                 stake_snapshot = current_stake
-            tg_send(f"Demo stake reset to ${stake_snapshot:.2f} USD for future trades.")
+            tg_send(f"Stake reset to ${stake_snapshot:.2f} USD for future trades.")
             return
         try:
             requested = float(args[0].replace("$", ""))
@@ -1403,8 +1405,8 @@ def handle_command(text):
             return
         with state_lock:
             current_stake = requested
-        log.info("Demo stake changed by authorized Telegram command to $%.2f", requested)
-        tg_send(f"Demo stake set to ${requested:.2f} USD for future trades only. Open trades are unchanged.")
+        log.info("Stake changed by authorized Telegram command to $%.2f", requested)
+        tg_send(f"Stake set to ${requested:.2f} USD for future trades only. Open trades are unchanged.")
     elif command == "/status":
         tg_send(status_text())
     elif command == "/stats":
@@ -1460,6 +1462,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "iq_connected": iq_connected,
                     "balance": IQ_BALANCE,
                     "auto_trade_demo": AUTO_TRADE_DEMO,
+                    "auto_trade_real": AUTO_TRADE_REAL,
+                    "auto_trade": AUTO_TRADE,
                     "pending": pending_signal is not None,
                     "open_trades": len(open_trades),
                     "last_scan": last_scan_info,
@@ -1512,10 +1516,10 @@ def get_pairs():
 
 def main():
     log.info(
-        "CONFIG: BROKER=%s PRODUCT=%s BALANCE=%s AUTO_DEMO=%s MIN_SCORE=%s "
+        "CONFIG: BROKER=%s PRODUCT=%s BALANCE=%s MODE=%s AUTO_TRADE=%s MIN_SCORE=%s "
         "REQUIRE_PAYOUT=%s REQUIRE_ASSET=%s MIN_PAYOUT=%s PREP=%ss STAKE=%s "
         "STAKE_CAP=%s MAX_TRADES_DAY=%s MAX_LOSSES_DAY=%s",
-        BROKER, IQ_PRODUCT, IQ_BALANCE, AUTO_TRADE_DEMO, MIN_CONFIDENCE,
+        BROKER, IQ_PRODUCT, IQ_BALANCE, ACCOUNT_MODE_LABEL, AUTO_TRADE, MIN_CONFIDENCE,
         REQUIRE_PAYOUT, REQUIRE_ASSET_AVAILABILITY, MIN_PAYOUT, PREPARE_SECONDS,
         STAKE_AMOUNT, MAX_STAKE_AMOUNT, MAX_TRADES_PER_DAY, MAX_LOSSES_PER_DAY,
     )
@@ -1529,10 +1533,12 @@ def main():
         raise SystemExit("This candidate supports Binary only")
     if not IQ_EMAIL or not IQ_PASSWORD:
         raise SystemExit("Missing IQ_EMAIL or IQ_PASSWORD")
+    if AUTO_TRADE_DEMO and AUTO_TRADE_REAL:
+        raise SystemExit("Set only one of AUTO_TRADE_DEMO or AUTO_TRADE_REAL to true.")
     if AUTO_TRADE_DEMO and IQ_BALANCE != "PRACTICE":
-        raise SystemExit(
-            "SAFETY STOP: AUTO_TRADE_DEMO=true requires IQ_BALANCE=PRACTICE."
-        )
+        raise SystemExit("AUTO_TRADE_DEMO=true requires IQ_BALANCE=PRACTICE.")
+    if AUTO_TRADE_REAL and IQ_BALANCE != "REAL":
+        raise SystemExit("AUTO_TRADE_REAL=true requires IQ_BALANCE=REAL.")
 
     load_history()
     start_health_server()
@@ -1548,7 +1554,7 @@ def main():
         return
 
     tg_send(
-        f"🚀 Options demo bot started\n"
+        f"🚀 Options bot started | {ACCOUNT_MODE_LABEL}\n"
         f"Balance: {IQ_BALANCE} | Product: {IQ_PRODUCT}\n"
         f"Gate: score {current_min_confidence:g}+ / 100 | Payout required={REQUIRE_PAYOUT} | Asset required={REQUIRE_ASSET_AVAILABILITY}\n"
         f"Stake: ${current_stake:.2f} USD | bot cap: {'none' if MAX_STAKE_AMOUNT == 0 else f'${MAX_STAKE_AMOUNT:.2f}'}\n"
