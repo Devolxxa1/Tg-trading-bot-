@@ -1,4 +1,4 @@
-"""
+
 Options Trading Bot - IQ Option first, Pocket Option adapter later
 =================================================================
 
@@ -11,8 +11,8 @@ What changed from the old signal spammer
 ----------------------------------------
 - Strategy rules contribute to a weighted score; MIN_CONFIDENCE is the
   controlling strategy threshold, rather than a second hidden technical gate.
-- Broker availability and payout checks are optional PRACTICE-mode vetoes; they
-  can be explicitly disabled, while broker-side rejection still applies.
+- Binary-family availability is checked before any order; payout is an optional
+  additional veto. Unavailable or unknown availability blocks the order.
 - A setup must survive two independent scans before you are alerted.
 - Only one pending setup at a time, plus a global cooldown between alerts.
 - Daily trade/loss limits and a cooldown after a loss. Fixed stake, no martingale.
@@ -27,7 +27,7 @@ Safety
 - No real-money fallback, no doubling, no recovery trades.
 - A score is a strategy score, not a guaranteed probability of winning.
 
-Render start command: python Main.py
+Candidate start command: python Main_binary.py (not broker-validated)
 """
 
 import json
@@ -41,6 +41,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
+
+from secure_iqoption import enable_verified_tls
 
 try:
     from iqoptionapi.stable_api import IQ_Option
@@ -78,13 +80,13 @@ BROKER = os.getenv("BROKER", "iqoption").strip().lower()
 IQ_EMAIL = os.getenv("IQ_EMAIL", "").strip()
 IQ_PASSWORD = os.getenv("IQ_PASSWORD", "")
 IQ_BALANCE = os.getenv("IQ_BALANCE", "PRACTICE").strip().upper()
-IQ_PRODUCT = os.getenv("IQ_PRODUCT", "binary").strip().lower()  # binary | digital
+IQ_PRODUCT = "binary"  # fixed: this build does not offer Blitz or Digital
 
 AUTO_TRADE_DEMO = env_bool("AUTO_TRADE_DEMO", True)
 MIN_CONFIDENCE = env_float("MIN_CONFIDENCE", 80.0)  # strategy points, 0-100
 MIN_PAYOUT = env_float("MIN_PAYOUT", 0.80)  # used only when REQUIRE_PAYOUT=true
 REQUIRE_PAYOUT = env_bool("REQUIRE_PAYOUT", False)
-REQUIRE_ASSET_AVAILABILITY = env_bool("REQUIRE_ASSET_AVAILABILITY", False)
+REQUIRE_ASSET_AVAILABILITY = True  # binary contract must be confirmed open before order
 PREPARE_SECONDS = env_int("PREPARE_SECONDS", 60)
 # Set MAX_STAKE_AMOUNT=0 for no bot-side cap; the broker/account may still reject the order.
 MAX_STAKE_AMOUNT = max(0.0, env_float("MAX_STAKE_AMOUNT", 0.0))
@@ -123,10 +125,10 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 DEFAULT_PAIRS = ["EURUSD", "GBPUSD", "USDJPY"]
 IQ_PAIRS_RAW = os.getenv("IQ_PAIRS", ",".join(DEFAULT_PAIRS)).strip()
 TIMEFRAMES = [
-    int(x) for x in os.getenv("TIMEFRAMES", "300,900").split(",") if x.strip().isdigit()
+    int(x) for x in os.getenv("TIMEFRAMES", "60,300,900,3600").split(",") if x.strip().isdigit()
 ]
 if not TIMEFRAMES:
-    TIMEFRAMES = [300, 900]
+    TIMEFRAMES = [60, 300, 900, 3600]
 MAX_PAIRS = env_int("MAX_PAIRS", 0)
 INCLUDE_OTC = env_bool("INCLUDE_OTC", False)
 
@@ -248,7 +250,8 @@ def connect_iq():
     global api, iq_connected
     if IQ_Option is None:
         raise RuntimeError("iqoption package is not installed")
-    log.info("Connecting to IQ Option...")
+    log.info("Connecting to IQ Option with certificate verification enabled...")
+    enable_verified_tls()
     client = IQ_Option(IQ_EMAIL, IQ_PASSWORD)
     check, reason = client.connect()
     if not check:
@@ -590,11 +593,7 @@ def register_active_aliases(data):
 
 
 def is_asset_available(asset):
-    """Check binary/turbo availability without touching the digital endpoint."""
-    if IQ_PRODUCT == "digital":
-        # Digital availability is deliberately fail-closed until its own
-        # underlying-list lookup is implemented without the hanging endpoint.
-        return False
+    """Check the Binary/Turbo family availability; fail closed if init is unknown."""
     data = get_binary_init()
     if not data:
         return False
@@ -605,9 +604,7 @@ def is_asset_available(asset):
 
 
 def get_payout(asset):
-    """Return payout fraction (0.85 = 85%) or None if unknown."""
-    if IQ_PRODUCT == "digital":
-        return None
+    """Return Binary/Turbo family payout fraction, or None if unknown."""
     data = get_binary_init()
     if not data:
         return None
@@ -743,8 +740,8 @@ def analyze(asset, timeframe, check_broker=True):
     )
 
     score = min(score, 100)
-    # MIN_CONFIDENCE is the single technical-score threshold. Optional broker
-    # vetoes are independently configurable for the user's PRACTICE-only runs.
+    # MIN_CONFIDENCE is the strategy-score gate. Broker availability is a
+    # separate mandatory condition for every binary order.
     valid = score >= current_min_confidence
 
     payout = get_payout(asset)
@@ -762,11 +759,8 @@ def analyze(asset, timeframe, check_broker=True):
 
     if check_broker:
         available = is_asset_available(asset)
-        if REQUIRE_ASSET_AVAILABILITY:
-            rules.append({"id": "broker_open", "pass": available, "detail": IQ_PRODUCT})
-            valid = valid and available
-        else:
-            rules.append({"id": "broker_open", "pass": True, "detail": f"bypassed; reported_available={available}"})
+        rules.append({"id": "broker_open", "pass": available, "detail": IQ_PRODUCT})
+        valid = valid and available
 
         sess = session_open()
         rules.append({"id": "session", "pass": sess, "detail": f"UTC hour {datetime.now(timezone.utc).hour}"})
@@ -813,9 +807,10 @@ def pick_expiry(timeframe):
 # Order execution and result tracking
 # ---------------------------------------------------------------------------
 def place_order(asset, direction, stake, expiry_minutes):
+    # The installed IQ Option wrapper routes 1-5 minute expiries through its
+    # Turbo option type, and longer expiries through Binary. Both are the
+    # Binary-family path in this bot; Blitz and Digital are not used here.
     with api_lock:
-        if IQ_PRODUCT == "digital":
-            return api.buy_digital_spot(asset, stake, direction, expiry_minutes * 60)
         return api.buy(stake, asset, direction, expiry_minutes)
 
 
@@ -889,21 +884,6 @@ def get_binary_result(order_id, stake):
     return None
 
 
-def get_digital_result(order_id, stake):
-    try:
-        with api_lock:
-            result = api.check_win_digital_v2(order_id)
-    except Exception:
-        return None
-    if isinstance(result, dict):
-        return parse_closed_item(result, stake)
-    if isinstance(result, (int, float)):
-        profit = float(result)
-        outcome = "win" if profit > 0 else "loss" if profit < 0 else "tie"
-        return {"outcome": outcome, "profit": round(profit, 2)}
-    return None
-
-
 def finalize_trade(trade, result):
     global cooldown_until
     with state_lock:
@@ -953,10 +933,7 @@ def track_trade(trade):
     result = None
     while time.time() < deadline and not stop_event.is_set():
         try:
-            if IQ_PRODUCT == "digital":
-                result = get_digital_result(trade["order_id"], trade["stake"])
-            else:
-                result = get_binary_result(trade["order_id"], trade["stake"])
+            result = get_binary_result(trade["order_id"], trade["stake"])
         except Exception as exc:
             log.warning("Result poll error: %s", exc)
         if result:
@@ -1497,8 +1474,8 @@ def main():
             "Only BROKER=iqoption is implemented in this version. "
             "The broker layer is separated so Pocket Option can be added after IQ Option is stable."
         )
-    if IQ_PRODUCT not in ("binary", "digital"):
-        raise SystemExit("IQ_PRODUCT must be 'binary' or 'digital'")
+    if IQ_PRODUCT != "binary":
+        raise SystemExit("This candidate supports Binary only")
     if not IQ_EMAIL or not IQ_PASSWORD:
         raise SystemExit("Missing IQ_EMAIL or IQ_PASSWORD")
     if AUTO_TRADE_DEMO and IQ_BALANCE != "PRACTICE":
