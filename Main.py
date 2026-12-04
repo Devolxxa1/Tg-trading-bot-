@@ -1,4 +1,4 @@
-
+"""
 Options Trading Bot - IQ Option first, Pocket Option adapter later
 =================================================================
 
@@ -604,7 +604,7 @@ def is_asset_available(asset):
 
 
 def get_payout(asset):
-    """Return Binary/Turbo family payout fraction, or None if unknown."""
+    # Return Binary/Turbo family payout fraction, or None if unknown.
     data = get_binary_init()
     if not data:
         return None
