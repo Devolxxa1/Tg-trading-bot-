@@ -42,14 +42,65 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-from secure_iqoption import enable_verified_tls
-
 try:
     from iqoptionapi.stable_api import IQ_Option
     import iqoptionapi.constants as IQ_CONSTANTS
 except Exception:
     IQ_Option = None
     IQ_CONSTANTS = None
+
+
+def enable_verified_tls():
+    """Restore normal certificate checks in iqoption==6.8.9.1 for HTTP and WS."""
+    import ssl
+    import certifi
+    import iqoptionapi.api as api_module
+    import iqoptionapi.global_value as global_value
+    from iqoptionapi.ws.client import WebsocketClient
+
+    api_cls = api_module.IQOptionAPI
+    if getattr(api_cls, "_verified_tls_enabled", False):
+        return
+    original_init = api_cls.__init__
+
+    def secure_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self.session.verify = certifi.where()
+
+    def secure_start_websocket(self):
+        global_value.check_websocket_if_connect = None
+        global_value.check_websocket_if_error = False
+        global_value.websocket_error_reason = None
+        self.websocket_client = WebsocketClient(self)
+        ssl_options = {
+            "cert_reqs": ssl.CERT_REQUIRED,
+            "check_hostname": True,
+            "ca_certs": certifi.where(),
+        }
+        self.websocket_thread = threading.Thread(
+            target=self.websocket.run_forever,
+            kwargs={"sslopt": ssl_options},
+            daemon=True,
+        )
+        self.websocket_thread.start()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if global_value.check_websocket_if_error:
+                return False, str(global_value.websocket_error_reason or "TLS/WebSocket error")
+            if global_value.check_websocket_if_connect == 1:
+                return True, None
+            if global_value.check_websocket_if_connect == 0:
+                return False, "WebSocket closed before connection"
+            time.sleep(0.05)
+        try:
+            self.websocket.close()
+        except Exception:
+            pass
+        return False, "Timed out waiting for verified WebSocket connection"
+
+    api_cls.__init__ = secure_init
+    api_cls.start_websocket = secure_start_websocket
+    api_cls._verified_tls_enabled = True
 
 
 # ---------------------------------------------------------------------------
