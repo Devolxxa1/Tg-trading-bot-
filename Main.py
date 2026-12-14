@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
-from iqoptionapi.constants import OP_code
+import iqoptionapi.constants as OP_code
 from iqoptionapi.stable_api import IQ_Option
 
 
