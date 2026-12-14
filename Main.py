@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -139,6 +140,12 @@ def status_text():
         )
 
 
+def parse_number_argument(value):
+    """Accept values such as 2, $2, 2$, 60, and 60%."""
+    cleaned = re.sub(r"[$%,]", "", value.strip())
+    return float(cleaned)
+
+
 def handle_telegram_command(text):
     parts = text.strip().split()
     if not parts:
@@ -153,10 +160,10 @@ def handle_telegram_command(text):
             "/status — bot status\n"
             "/stats — daily counts and P/L\n"
             "/stake — show stake\n"
-            "/stake <amount> — set positive stake\n"
+            "/stake <amount> — set positive stake (2, $2, or 2$)\n"
             "/stake reset — restore default stake\n"
             "/confidence — show minimum score\n"
-            "/confidence <0-100> — set minimum score\n"
+            "/confidence <0-100> — set minimum score (60 or 60%)\n"
             "/signal — last scanned signal\n"
             "/pause — pause new trades\n"
             "/resume — resume scanning/trading"
@@ -185,14 +192,14 @@ def handle_telegram_command(text):
         if args[0].lower() == "reset":
             with state_lock:
                 state["stake"] = DEFAULT_STAKE
-            return f"Stake reset to {DEFAULT_STAKE}"
+                return f"Stake reset to {DEFAULT_STAKE}"
         try:
-            amount = float(args[0])
+            amount = parse_number_argument(args[0])
             if not math.isfinite(amount) or amount <= 0:
                 return "Stake must be a positive finite number."
             with state_lock:
                 state["stake"] = amount
-            return f"Stake set to {amount}"
+                return f"Stake set to {amount}"
         except ValueError:
             return "Usage: /stake <positive amount>"
 
@@ -201,12 +208,15 @@ def handle_telegram_command(text):
             with state_lock:
                 return f"Minimum strategy score: {state['confidence']}/100"
         try:
-            value = int(args[0])
+            value = parse_number_argument(args[0])
+            if not math.isfinite(value) or not value.is_integer():
+                return "Confidence score must be a whole number from 0 to 100."
+            value = int(value)
             if not 0 <= value <= 100:
                 return "Confidence score must be between 0 and 100."
             with state_lock:
                 state["confidence"] = value
-            return f"Minimum strategy score set to {value}/100"
+                return f"Minimum strategy score set to {value}/100"
         except ValueError:
             return "Usage: /confidence <0-100>"
 
@@ -232,6 +242,7 @@ def telegram_loop():
             params = {"timeout": 25}
             if offset is not None:
                 params["offset"] = offset
+
             response = requests.get(url, params=params, timeout=35)
             response.raise_for_status()
 
@@ -265,10 +276,10 @@ class HealthHandler(BaseHTTPRequestHandler):
             return
 
         with state_lock:
-            body = (
-                "OK\n"
-                if self.path == "/health"
-                else (
+            if self.path == "/health":
+                body = "OK\n"
+            else:
+                body = (
                     f"connected={state['connected']}\n"
                     f"mode={state['balance_mode']}\n"
                     f"trades_today={state['trades_today']}\n"
@@ -277,7 +288,6 @@ class HealthHandler(BaseHTTPRequestHandler):
                     f"active_trade={state['active_trade']}\n"
                     f"last_error={state['last_error'][:300]}\n"
                 )
-            )
 
         data = body.encode("utf-8")
         self.send_response(200)
@@ -311,10 +321,12 @@ def ema(values, period):
 def rsi(values, period=14):
     if len(values) < period + 1:
         return None
+
     changes = [values[i] - values[i - 1] for i in range(1, len(values))]
     recent = changes[-period:]
     gains = sum(max(x, 0.0) for x in recent) / period
     losses = sum(max(-x, 0.0) for x in recent) / period
+
     if losses == 0:
         return 100.0
     return 100.0 - (100.0 / (1.0 + gains / losses))
@@ -331,18 +343,22 @@ def candle_value(candle, *keys):
 def only_closed_candles(candles, interval):
     now = time.time()
     closed = []
+
     for candle in candles or []:
         try:
             start = candle.get("from", candle.get("at"))
             if start is None:
                 continue
             start = int(start)
-            # Ignore the currently forming candle.
             if start + interval <= now:
                 closed.append(candle)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, AttributeError):
             continue
-    return sorted(closed, key=lambda c: int(c.get("from", c.get("at", 0))))
+
+    return sorted(
+        closed,
+        key=lambda c: int(c.get("from", c.get("at", 0))),
+    )
 
 
 def score_candles(candles, interval, higher_timeframe_direction=None):
@@ -360,11 +376,6 @@ def score_candles(candles, interval, higher_timeframe_direction=None):
 
     fast = ema(closes[-40:], 8)
     slow = ema(closes[-60:], 21)
-    momentum_base = closes[-4]
-    current = closes[-1]
-    current_open = opens[-1]
-    current_high = highs[-1]
-    current_low = lows[-1]
     current_rsi = rsi(closes, 14)
 
     if fast is None or slow is None or current_rsi is None:
@@ -372,14 +383,17 @@ def score_candles(candles, interval, higher_timeframe_direction=None):
 
     direction = "call" if fast > slow else "put"
     score = 0
+    current = closes[-1]
+    current_open = opens[-1]
 
-    # Trend, price position, short momentum, RSI, and candle strength.
     if (direction == "call" and current > slow) or (
         direction == "put" and current < slow
     ):
         score += 20
-    score += 25  # EMA direction is the initial directional vote.
 
+    score += 25
+
+    momentum_base = closes[-4]
     if (direction == "call" and current > momentum_base) or (
         direction == "put" and current < momentum_base
     ):
@@ -390,7 +404,7 @@ def score_candles(candles, interval, higher_timeframe_direction=None):
     elif direction == "put" and 30 <= current_rsi <= 50:
         score += 15
 
-    candle_range = max(current_high - current_low, 1e-12)
+    candle_range = max(highs[-1] - lows[-1], 1e-12)
     body_strength = abs(current - current_open) / candle_range
     candle_matches = (
         (direction == "call" and current > current_open)
@@ -428,11 +442,11 @@ def connect_iq():
 
     if not connected:
         raise RuntimeError(f"IQ Option connection failed: {result}")
-
     if hasattr(api, "check_connect") and not api.check_connect():
         raise RuntimeError("IQ Option wrapper reports disconnected after login")
 
     api.change_balance(BALANCE_MODE)
+
     with state_lock:
         state["connected"] = True
         state["last_error"] = ""
@@ -442,25 +456,69 @@ def connect_iq():
 
 
 def get_open_binary_pairs():
-    data = api.get_all_open_time()
+    """
+    Read only Binary/Turbo initialization data.
+
+    Do not call api.get_all_open_time() here: that wrapper also requests
+    Digital-market data, which can fail independently of Binary/Turbo data.
+    """
+    try:
+        data = api.get_all_init_v2()
+    except Exception:
+        log.exception("Could not fetch Binary/Turbo initialization data")
+        return []
+
+    if not isinstance(data, dict):
+        log.warning("Binary/Turbo initialization data was empty or invalid")
+        return []
+
     pairs = set()
 
     for product in ("binary", "turbo"):
-        for symbol, details in (data.get(product) or {}).items():
-            if isinstance(details, dict) and details.get("open") is True:
-                pairs.add(symbol)
+        product_data = data.get(product)
+        if not isinstance(product_data, dict):
+            continue
+
+        actives = product_data.get("actives")
+        if not isinstance(actives, dict):
+            continue
+
+        for active in actives.values():
+            if not isinstance(active, dict):
+                continue
+            if active.get("enabled") is not True:
+                continue
+            if active.get("is_suspended") is True:
+                continue
+
+            name = active.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+
+            # Broker active names are commonly formatted like "turbo.EURUSD".
+            parts = name.split(".", 1)
+            if len(parts) != 2 or not parts[1].strip():
+                log.debug("Skipping active with unexpected name format: %r", name)
+                continue
+
+            pairs.add(parts[1].strip())
+
+    if not pairs:
+        log.warning("No open Binary/Turbo pairs found in initialization data")
 
     return sorted(pairs)
 
 
 def get_market_candles(symbol, interval, count=CANDLE_COUNT):
-    return api.get_candles(symbol, interval, count, time.time())
+    candles = api.get_candles(symbol, interval, count, time.time())
+    return candles or []
 
 
 def make_signal(symbol):
-    candles_by_interval = {}
-    for interval in TIMEFRAMES:
-        candles_by_interval[interval] = get_market_candles(symbol, interval)
+    candles_by_interval = {
+        interval: get_market_candles(symbol, interval)
+        for interval in TIMEFRAMES
+    }
 
     five_minute = score_candles(candles_by_interval[300], 300)
     higher_direction = five_minute["direction"] if five_minute else None
@@ -483,11 +541,7 @@ def place_and_settle_trade(symbol, signal):
     reset_daily_stats_if_needed()
 
     with state_lock:
-        if state["paused"]:
-            return
-        if not state["auto_trade"]:
-            return
-        if state["active_trade"]:
+        if state["paused"] or not state["auto_trade"] or state["active_trade"]:
             return
         if state["trades_today"] >= MAX_TRADES_DAY:
             return
@@ -520,6 +574,7 @@ def place_and_settle_trade(symbol, signal):
         f"expiry={expiry_minutes}m, RSI={signal['rsi']}"
     )
     log.info(message)
+
     with state_lock:
         state["last_signal"] = message
     telegram_send(message)
@@ -537,18 +592,16 @@ def place_and_settle_trade(symbol, signal):
         telegram_send(f"Order accepted for {symbol}; trade ID: {trade_id}")
         log.info("Order accepted: symbol=%s id=%s", symbol, trade_id)
 
-        # The wrapper's settlement call waits for the binary trade result.
-        pnl = api.check_win_v3(trade_id)
-        pnl = float(pnl)
-
+        pnl = float(api.check_win_v3(trade_id))
         with state_lock:
             state["pnl_today"] += pnl
             if pnl < 0:
                 state["losses_today"] += 1
+            losses = state["losses_today"]
 
         telegram_send(
             f"Trade settled: {symbol}; reported P/L={pnl:.2f}. "
-            f"Daily losses={state['losses_today']}/{MAX_LOSSES_DAY}"
+            f"Daily losses={losses}/{MAX_LOSSES_DAY}"
         )
         log.info("Trade settled: symbol=%s id=%s pnl=%s", symbol, trade_id, pnl)
 
@@ -556,8 +609,8 @@ def place_and_settle_trade(symbol, signal):
         log.exception("Trade or settlement error")
         with state_lock:
             state["last_error"] = str(exc)[:300]
-            # Avoid placing another trade if the order's outcome is uncertain.
             state["paused"] = True
+
         telegram_send(
             "Trade/settlement error. New trades paused to avoid duplicate "
             "orders; inspect Render logs and broker history."
@@ -582,12 +635,19 @@ def scanner_loop():
                 connect_iq()
 
             if time.time() - last_market_refresh >= MARKET_REFRESH_SECONDS:
-                pairs = get_open_binary_pairs()
-                last_market_refresh = time.time()
-                log.info("Open Binary/Turbo pairs found: %s", len(pairs))
+                refreshed_pairs = get_open_binary_pairs()
+
+                # Retry sooner if the broker returned no usable market list.
+                if refreshed_pairs:
+                    pairs = refreshed_pairs
+                    last_market_refresh = time.time()
+                    log.info("Open Binary/Turbo pairs found: %s", len(pairs))
+                else:
+                    pairs = []
+                    last_market_refresh = time.time() - MARKET_REFRESH_SECONDS + 30
 
             if not pairs:
-                log.info("No open Binary/Turbo pairs returned by broker")
+                log.info("No open Binary/Turbo pairs returned; will retry")
                 time.sleep(SCAN_SECONDS)
                 continue
 
@@ -603,7 +663,6 @@ def scanner_loop():
 
                     with state_lock:
                         threshold = state["confidence"]
-                    with state_lock:
                         state["last_signal"] = (
                             f"{symbol} {signal['direction'].upper()} "
                             f"score={signal['score']}/100 "
@@ -630,10 +689,9 @@ def scanner_loop():
 
 def main():
     start_health_server()
-
     threading.Thread(target=telegram_loop, daemon=True).start()
-
     connect_iq()
+
     telegram_send(
         "Bot started. It scans open Binary/Turbo pairs on 1m, 2m, and 5m "
         "candles. Use /confidence and /stake to configure."
