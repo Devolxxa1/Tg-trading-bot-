@@ -7,18 +7,18 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import requests
 import iqoptionapi.constants as OP_code
+import requests
 from iqoptionapi.stable_api import IQ_Option
 
 
-# ---------------- Configuration ----------------
+# ---------- Configuration ----------
 
 def env_bool(name, default=False):
     value = os.getenv(name)
-    return default if value is None else value.strip().lower() in {
-        "1", "true", "yes", "on"
-    }
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def env_float(name, default):
@@ -46,7 +46,7 @@ AUTO_TRADE = env_bool("AUTO_TRADE", False)
 AUTO_TRADE_REAL = env_bool("AUTO_TRADE_REAL", False)
 
 DEFAULT_STAKE = env_float("STAKE", 1.0)
-MIN_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", 50)))
+DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", 50)))
 MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", 5))
 MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", 2))
 SCAN_SECONDS = max(5, env_int("SCAN_SECONDS", 10))
@@ -64,14 +64,14 @@ if BALANCE_MODE == "REAL" and not AUTO_TRADE_REAL:
 if DEFAULT_STAKE <= 0:
     raise ValueError("STAKE must be positive")
 if not IQ_EMAIL or not IQ_PASSWORD:
-    raise RuntimeError("Set IQ_EMAIL and IQ_PASSWORD as Render environment secrets")
+    raise RuntimeError("Set IQ_EMAIL and IQ_PASSWORD in Render environment settings")
 if not TG_TOKEN or not TG_CHAT_ID:
     raise RuntimeError(
-        "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID as Render environment secrets"
+        "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Render environment settings"
     )
 
 
-# ---------------- Logging and shared state ----------------
+# ---------- Logging and state ----------
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -87,8 +87,7 @@ state = {
     "connection_stage": "Not started",
     "paused": False,
     "stake": DEFAULT_STAKE,
-    "confidence": MIN_CONFIDENCE,
-    "balance_mode": BALANCE_MODE,
+    "confidence": DEFAULT_CONFIDENCE,
     "auto_trade": AUTO_TRADE,
     "active_trade": False,
     "last_signal": "No signal scanned yet",
@@ -106,13 +105,13 @@ next_connection_attempt = 0.0
 seen_entries = set()
 
 
-def set_connection_stage(stage):
+def set_stage(stage):
     with state_lock:
         state["connection_stage"] = stage
     log.info("IQ Option connection stage: %s", stage)
 
 
-def reset_daily_stats_if_needed():
+def reset_daily_stats():
     today = datetime.now(timezone.utc).date().isoformat()
     with state_lock:
         if state["day"] != today:
@@ -122,23 +121,30 @@ def reset_daily_stats_if_needed():
             state["pnl_today"] = 0.0
 
 
-# ---------------- Binary/Turbo active-code map ----------------
+# ---------- Symbol mapping ----------
+
+def normalize_symbol(name):
+    """Return a ticker-like symbol; reject display labels with spaces/punctuation."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+
+    name = name.strip()
+    if "." in name:
+        name = name.split(".", 1)[1].strip()
+
+    # Allows tickers such as EURUSD, EURUSD-OTC, US100; rejects display labels.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        return None
+    return name
+
 
 def load_binary_turbo_active_map(candidate):
-    """
-    Load only Binary/Turbo symbols from get_all_init_v2().
-    Avoid update_ACTIVES_OPCODE(), which also invokes unrelated market-data
-    initialization paths.
-    """
     log.info("Requesting Binary/Turbo active data with get_all_init_v2()")
     data = candidate.get_all_init_v2()
-
     if not isinstance(data, dict):
         raise RuntimeError("get_all_init_v2 returned empty or invalid data")
 
     active_codes = {}
-    enabled_values = (True, 1, "1", "true", "True")
-
     for product in ("binary", "turbo"):
         product_data = data.get(product)
         if not isinstance(product_data, dict):
@@ -152,133 +158,32 @@ def load_binary_turbo_active_map(candidate):
             if not isinstance(active, dict):
                 continue
 
-            name = active.get("name")
-            if not isinstance(name, str) or not name.strip():
+            symbol = normalize_symbol(active.get("name"))
+            if not symbol:
                 continue
 
-            # Include all named IDs in the candle lookup map. The scanner
-            # separately checks whether each market is currently open.
-            raw_active_id = active.get("id", raw_id)
             try:
-                active_id = int(raw_active_id)
+                active_id = int(active.get("id", raw_id))
             except (TypeError, ValueError):
                 continue
 
-            parts = name.split(".", 1)
-            symbol = parts[1].strip() if len(parts) == 2 else name.strip()
-            if symbol:
-                active_codes[symbol] = active_id
+            active_codes[symbol] = active_id
 
     if not active_codes:
         raise RuntimeError(
-            "No Binary/Turbo active codes found in get_all_init_v2 response"
+            "No valid ticker symbols found in Binary/Turbo active data"
         )
 
-    # iqoptionapi.get_candles() resolves symbols through OP_code.ACTIVES.
-    if not isinstance(getattr(OP_code, "ACTIVES", None), dict):
-        raise RuntimeError("iqoptionapi OP_code.ACTIVES is not a dictionary")
+    active_map = getattr(OP_code, "ACTIVES", None)
+    if not isinstance(active_map, dict):
+        raise RuntimeError("iqoptionapi.constants.ACTIVES map is unavailable")
 
-    OP_code.ACTIVES.update(active_codes)
-    log.info("Loaded %d Binary/Turbo active codes", len(active_codes))
+    active_map.update(active_codes)
+    log.info("Loaded %d valid Binary/Turbo active codes", len(active_codes))
     return set(active_codes)
 
 
-# ---------------- IQ Option connection ----------------
-
-def connection_worker():
-    global api, supported_symbols, next_connection_attempt
-
-    candidate = None
-    try:
-        with state_lock:
-            state["connected"] = False
-            state["last_error"] = ""
-        api = None
-        supported_symbols = set()
-
-        set_connection_stage("Creating IQ Option client")
-        candidate = IQ_Option(IQ_EMAIL, IQ_PASSWORD)
-
-        set_connection_stage("Calling IQ_Option.connect()")
-        log.info("Starting IQ Option login; credentials are not logged")
-        result = candidate.connect()
-        log.info("IQ_Option.connect() returned")
-
-        connected = result[0] if isinstance(result, tuple) else bool(result)
-        if not connected:
-            raise RuntimeError(f"IQ Option login returned failure: {result}")
-
-        if hasattr(candidate, "check_connect"):
-            set_connection_stage("Checking connection after login")
-            if not candidate.check_connect():
-                raise RuntimeError("IQ Option reports disconnected after login")
-
-        set_connection_stage(f"Selecting {BALANCE_MODE} balance")
-        candidate.change_balance(BALANCE_MODE)
-        log.info("Balance mode selected: %s", BALANCE_MODE)
-
-        set_connection_stage("Loading Binary/Turbo active-code map")
-        symbols = load_binary_turbo_active_map(candidate)
-
-        if hasattr(candidate, "check_connect") and not candidate.check_connect():
-            raise RuntimeError("IQ Option disconnected while loading active codes")
-
-        # Publish the client only after login and active-map setup both pass.
-        api = candidate
-        supported_symbols = symbols
-        with state_lock:
-            state["connected"] = True
-            state["connection_stage"] = "Connected"
-            state["last_error"] = ""
-
-        log.info(
-            "IQ Option ready in %s mode; %d Binary/Turbo symbols loaded",
-            BALANCE_MODE,
-            len(symbols),
-        )
-        telegram_send(
-            f"IQ Option connected in {BALANCE_MODE} mode. "
-            f"Supported symbols: {len(symbols)}."
-        )
-
-    except Exception as exc:
-        log.exception("IQ Option connection/initialization failed")
-        api = None
-        supported_symbols = set()
-        with state_lock:
-            state["connected"] = False
-            state["connection_stage"] = "Failed"
-            state["last_error"] = str(exc)[:300]
-        next_connection_attempt = time.time() + CONNECT_RETRY_SECONDS
-        telegram_send(
-            f"IQ Option setup failed: {str(exc)[:250]}. "
-            f"Retrying in {CONNECT_RETRY_SECONDS} seconds."
-        )
-
-
-def start_connection_attempt():
-    global connection_thread
-
-    with connection_lock:
-        if connection_thread is not None and connection_thread.is_alive():
-            return
-        if time.time() < next_connection_attempt:
-            return
-
-        with state_lock:
-            state["connection_stage"] = "Starting connection worker"
-            state["connected"] = False
-
-        connection_thread = threading.Thread(
-            target=connection_worker,
-            name="iq-connection",
-            daemon=True,
-        )
-        connection_thread.start()
-        log.info("Started IQ Option connection worker")
-
-
-# ---------------- Telegram ----------------
+# ---------- Telegram ----------
 
 def telegram_send(text):
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
@@ -298,14 +203,14 @@ def status_text():
         return (
             f"Connected: {state['connected']}\n"
             f"Connection stage: {state['connection_stage']}\n"
-            f"Mode: {state['balance_mode']}\n"
+            f"Balance mode: {BALANCE_MODE}\n"
             f"Auto-trade enabled: {state['auto_trade']}\n"
             f"Paused: {state['paused']}\n"
             f"Stake: {state['stake']}\n"
             f"Minimum score: {state['confidence']}/100\n"
             f"Trades today: {state['trades_today']}/{MAX_TRADES_DAY}\n"
             f"Losses today: {state['losses_today']}/{MAX_LOSSES_DAY}\n"
-            f"Today's reported P/L: {state['pnl_today']:.2f}\n"
+            f"Today's P/L: {state['pnl_today']:.2f}\n"
             f"Active trade: {state['active_trade']}\n"
             f"Supported symbols: {len(supported_symbols)}\n"
             f"Last signal: {state['last_signal']}\n"
@@ -313,11 +218,11 @@ def status_text():
         )
 
 
-def parse_number_argument(value):
+def parse_amount(value):
     return float(re.sub(r"[$%,]", "", value.strip()))
 
 
-def handle_telegram_command(text):
+def handle_command(text):
     parts = text.strip().split()
     if not parts:
         return "Commands: /status /stats /stake /confidence /signal /pause /resume"
@@ -328,29 +233,21 @@ def handle_telegram_command(text):
     if command in {"/start", "/help"}:
         return (
             "Commands:\n"
-            "/status — bot and connection status\n"
-            "/stats — daily counts and P/L\n"
-            "/stake — show stake\n"
-            "/stake <amount> — set stake (2, $2, or 2$)\n"
-            "/stake reset — restore default stake\n"
-            "/confidence — show minimum score\n"
-            "/confidence <0-100> — set score (60 or 60%)\n"
-            "/signal — last scanned signal\n"
-            "/pause — pause new trades\n"
-            "/resume — resume scanning/trading"
+            "/status\n/stats\n/stake [amount|reset]\n"
+            "/confidence [0-100]\n/signal\n/pause\n/resume"
         )
 
     if command == "/status":
         return status_text()
 
     if command == "/stats":
-        reset_daily_stats_if_needed()
+        reset_daily_stats()
         with state_lock:
             return (
                 f"UTC day: {state['day']}\n"
                 f"Trades: {state['trades_today']}/{MAX_TRADES_DAY}\n"
                 f"Losses: {state['losses_today']}/{MAX_LOSSES_DAY}\n"
-                f"Reported P/L: {state['pnl_today']:.2f}"
+                f"P/L: {state['pnl_today']:.2f}"
             )
 
     if command == "/signal":
@@ -366,41 +263,41 @@ def handle_telegram_command(text):
                 state["stake"] = DEFAULT_STAKE
             return f"Stake reset to {DEFAULT_STAKE}"
         try:
-            amount = parse_number_argument(args[0])
+            amount = parse_amount(args[0])
             if not math.isfinite(amount) or amount <= 0:
-                return "Stake must be a positive finite number."
+                return "Stake must be a positive number."
             with state_lock:
                 state["stake"] = amount
             return f"Stake set to {amount}"
         except ValueError:
-            return "Usage: /stake <positive amount>"
+            return "Usage: /stake <amount>"
 
     if command == "/confidence":
         if not args:
             with state_lock:
-                return f"Minimum strategy score: {state['confidence']}/100"
+                return f"Minimum score: {state['confidence']}/100"
         try:
-            value = parse_number_argument(args[0])
+            value = parse_amount(args[0])
             if not math.isfinite(value) or not value.is_integer():
                 return "Confidence must be a whole number from 0 to 100."
             value = int(value)
             if not 0 <= value <= 100:
-                return "Confidence must be between 0 and 100."
+                return "Confidence must be from 0 to 100."
             with state_lock:
                 state["confidence"] = value
-            return f"Minimum strategy score set to {value}/100"
+            return f"Minimum score set to {value}/100"
         except ValueError:
             return "Usage: /confidence <0-100>"
 
     if command == "/pause":
         with state_lock:
             state["paused"] = True
-        return "Paused: no new trades will be placed."
+        return "Paused; no new trades will be placed."
 
     if command == "/resume":
         with state_lock:
             state["paused"] = False
-        return "Resumed. Auto-trading still follows the configured settings."
+        return "Resumed."
 
     return "Unknown command. Send /help."
 
@@ -429,25 +326,22 @@ def telegram_loop():
                     log.warning("Ignoring Telegram command from unauthorized chat")
                     continue
 
-                telegram_send(
-                    handle_telegram_command(message.get("text", ""))
-                )
+                telegram_send(handle_command(message.get("text", "")))
 
         except Exception:
             log.exception("Telegram polling failed")
             time.sleep(5)
 
 
-# ---------------- Render health endpoint ----------------
+# ---------- Render health endpoint ----------
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        reset_daily_stats_if_needed()
-
         if self.path not in {"/", "/health", "/stats"}:
             self.send_error(404)
             return
 
+        reset_daily_stats()
         with state_lock:
             if self.path == "/health":
                 body = "OK\n"
@@ -455,12 +349,10 @@ class HealthHandler(BaseHTTPRequestHandler):
                 body = (
                     f"connected={state['connected']}\n"
                     f"connection_stage={state['connection_stage']}\n"
-                    f"mode={state['balance_mode']}\n"
                     f"supported_symbols={len(supported_symbols)}\n"
                     f"trades_today={state['trades_today']}\n"
                     f"losses_today={state['losses_today']}\n"
                     f"pnl_today={state['pnl_today']:.2f}\n"
-                    f"active_trade={state['active_trade']}\n"
                     f"last_error={state['last_error'][:300]}\n"
                 )
 
@@ -481,7 +373,96 @@ def start_health_server():
     log.info("Health server listening on 0.0.0.0:%s", PORT)
 
 
-# ---------------- Strategy scoring ----------------
+# ---------- IQ Option connection ----------
+
+def connection_worker():
+    global api, supported_symbols, next_connection_attempt
+
+    try:
+        api = None
+        supported_symbols = set()
+        with state_lock:
+            state["connected"] = False
+            state["last_error"] = ""
+
+        set_stage("Creating IQ Option client")
+        candidate = IQ_Option(IQ_EMAIL, IQ_PASSWORD)
+
+        set_stage("Calling IQ_Option.connect()")
+        log.info("Starting IQ Option login; credentials are not logged")
+        result = candidate.connect()
+        log.info("IQ_Option.connect() returned")
+
+        connected = result[0] if isinstance(result, tuple) else bool(result)
+        if not connected:
+            raise RuntimeError(f"IQ Option login returned failure: {result}")
+
+        if hasattr(candidate, "check_connect"):
+            set_stage("Checking connection after login")
+            if not candidate.check_connect():
+                raise RuntimeError("IQ Option reports disconnected after login")
+
+        set_stage(f"Selecting {BALANCE_MODE} balance")
+        candidate.change_balance(BALANCE_MODE)
+        log.info("Balance mode selected: %s", BALANCE_MODE)
+
+        set_stage("Loading Binary/Turbo active-code map")
+        symbols = load_binary_turbo_active_map(candidate)
+
+        if hasattr(candidate, "check_connect") and not candidate.check_connect():
+            raise RuntimeError("IQ Option disconnected while loading active codes")
+
+        api = candidate
+        supported_symbols = symbols
+        with state_lock:
+            state["connected"] = True
+            state["connection_stage"] = "Connected"
+            state["last_error"] = ""
+
+        log.info(
+            "IQ Option ready in %s mode; %d valid symbols loaded",
+            BALANCE_MODE,
+            len(symbols),
+        )
+        telegram_send(
+            f"IQ Option connected in {BALANCE_MODE} mode. "
+            f"Valid symbols: {len(symbols)}."
+        )
+
+    except Exception as exc:
+        log.exception("IQ Option connection/initialization failed")
+        api = None
+        supported_symbols = set()
+        with state_lock:
+            state["connected"] = False
+            state["connection_stage"] = "Failed"
+            state["last_error"] = str(exc)[:300]
+        next_connection_attempt = time.time() + CONNECT_RETRY_SECONDS
+        telegram_send(
+            f"IQ Option setup failed: {str(exc)[:250]}. "
+            f"Retrying in {CONNECT_RETRY_SECONDS} seconds."
+        )
+
+
+def start_connection_attempt():
+    global connection_thread
+
+    with connection_lock:
+        if connection_thread is not None and connection_thread.is_alive():
+            return
+        if time.time() < next_connection_attempt:
+            return
+
+        connection_thread = threading.Thread(
+            target=connection_worker,
+            name="iq-connection",
+            daemon=True,
+        )
+        connection_thread.start()
+        log.info("Started IQ Option connection worker")
+
+
+# ---------- Strategy ----------
 
 def ema(values, period):
     if len(values) < period:
@@ -493,58 +474,47 @@ def ema(values, period):
     return result
 
 
-def rsi(values, period=14):
+def calculate_rsi(values, period=14):
     if len(values) < period + 1:
         return None
     changes = [values[i] - values[i - 1] for i in range(1, len(values))]
     recent = changes[-period:]
-    gains = sum(max(change, 0.0) for change in recent) / period
-    losses = sum(max(-change, 0.0) for change in recent) / period
+    gains = sum(max(x, 0.0) for x in recent) / period
+    losses = sum(max(-x, 0.0) for x in recent) / period
     if losses == 0:
         return 100.0
     return 100.0 - (100.0 / (1.0 + gains / losses))
 
 
-def candle_value(candle, *keys):
-    for key in keys:
-        value = candle.get(key)
-        if value is not None:
-            return float(value)
-    raise KeyError(f"Missing candle field: {keys}")
-
-
-def only_closed_candles(candles, interval):
+def closed_candles(candles, interval):
     now = time.time()
-    closed = []
+    result = []
     for candle in candles or []:
         try:
-            start = candle.get("from", candle.get("at"))
-            if start is not None and int(start) + interval <= now:
-                closed.append(candle)
+            start = int(candle.get("from", candle.get("at", 0)))
+            if start + interval <= now:
+                result.append(candle)
         except (TypeError, ValueError, AttributeError):
             continue
-    return sorted(
-        closed,
-        key=lambda item: int(item.get("from", item.get("at", 0))),
-    )
+    return sorted(result, key=lambda c: int(c.get("from", c.get("at", 0))))
 
 
-def score_candles(candles, interval, higher_timeframe_direction=None):
-    candles = only_closed_candles(candles, interval)
+def score_candles(candles, interval, higher_direction=None):
+    candles = closed_candles(candles, interval)
     if len(candles) < 30:
         return None
 
     try:
-        opens = [candle_value(c, "open") for c in candles]
-        closes = [candle_value(c, "close") for c in candles]
-        highs = [candle_value(c, "max", "high") for c in candles]
-        lows = [candle_value(c, "min", "low") for c in candles]
+        opens = [float(c["open"]) for c in candles]
+        closes = [float(c["close"]) for c in candles]
+        highs = [float(c.get("max", c.get("high"))) for c in candles]
+        lows = [float(c.get("min", c.get("low"))) for c in candles]
     except (KeyError, TypeError, ValueError):
         return None
 
     fast = ema(closes[-40:], 8)
     slow = ema(closes[-60:], 21)
-    current_rsi = rsi(closes, 14)
+    current_rsi = calculate_rsi(closes, 14)
     if fast is None or slow is None or current_rsi is None:
         return None
 
@@ -575,34 +545,26 @@ def score_candles(candles, interval, higher_timeframe_direction=None):
     if candle_matches:
         score += int(20 * min(body_strength, 1.0))
 
-    if higher_timeframe_direction:
-        score += 10 if direction == higher_timeframe_direction else -15
+    if higher_direction:
+        score += 10 if direction == higher_direction else -15
 
-    score = max(0, min(100, score))
-    candle_start = int(candles[-1].get("from", candles[-1].get("at", 0)))
     return {
         "direction": direction,
-        "score": score,
+        "score": max(0, min(100, score)),
         "interval": interval,
-        "candle_start": candle_start,
+        "candle_start": int(candles[-1].get("from", candles[-1].get("at", 0))),
         "rsi": round(current_rsi, 1),
     }
 
 
-# ---------------- Market data and signals ----------------
+# ---------- Market scan and trading ----------
 
 def get_open_binary_pairs():
     if api is None or not supported_symbols:
         return []
 
-    try:
-        data = api.get_all_init_v2()
-    except Exception:
-        log.exception("Could not fetch Binary/Turbo initialization data")
-        return []
-
+    data = api.get_all_init_v2()
     if not isinstance(data, dict):
-        log.warning("Binary/Turbo initialization data was empty or invalid")
         return []
 
     pairs = set()
@@ -624,64 +586,47 @@ def get_open_binary_pairs():
             if active.get("is_suspended") in enabled_values:
                 continue
 
-            name = active.get("name")
-            if not isinstance(name, str) or not name.strip():
-                continue
-
-            parts = name.split(".", 1)
-            symbol = parts[1].strip() if len(parts) == 2 else name.strip()
-            if symbol in supported_symbols:
+            symbol = normalize_symbol(active.get("name"))
+            if symbol and symbol in supported_symbols:
                 pairs.add(symbol)
 
-    if not pairs:
-        log.warning("No open Binary/Turbo pairs matched the active-code map")
     return sorted(pairs)
 
 
-def get_market_candles(symbol, interval, count=CANDLE_COUNT):
+def get_candles(symbol, interval):
     if symbol not in supported_symbols:
-        raise ValueError(f"Symbol is not in active-code map: {symbol}")
+        raise ValueError(f"Symbol not in active-code map: {symbol}")
     if api is None or not api.check_connect():
         raise ConnectionError("IQ Option connection is not active")
 
-    candles = api.get_candles(symbol, interval, count, time.time())
-
-    if api is None or not api.check_connect():
-        raise ConnectionError("IQ Option disconnected during candle request")
+    candles = api.get_candles(symbol, interval, CANDLE_COUNT, time.time())
     if not candles:
-        raise RuntimeError(
-            f"Empty candle response for {symbol}, interval={interval}"
-        )
+        raise RuntimeError(f"Empty candle response for {symbol}, {interval}s")
     return candles
 
 
 def make_signal(symbol):
-    candles_by_interval = {
-        interval: get_market_candles(symbol, interval)
-        for interval in TIMEFRAMES
-    }
+    candle_sets = {interval: get_candles(symbol, interval) for interval in TIMEFRAMES}
 
-    five_minute = score_candles(candles_by_interval[300], 300)
-    higher_direction = five_minute["direction"] if five_minute else None
+    five_min = score_candles(candle_sets[300], 300)
+    higher_direction = five_min["direction"] if five_min else None
 
     candidates = []
     for interval in TIMEFRAMES:
         confirmation = higher_direction if interval in (60, 120) else None
         result = score_candles(
-            candles_by_interval[interval],
+            candle_sets[interval],
             interval,
-            higher_timeframe_direction=confirmation,
+            higher_direction=confirmation,
         )
         if result:
             candidates.append(result)
 
-    return max(candidates, key=lambda item: item["score"]) if candidates else None
+    return max(candidates, key=lambda x: x["score"]) if candidates else None
 
 
-# ---------------- Orders and limits ----------------
-
-def place_and_settle_trade(symbol, signal):
-    reset_daily_stats_if_needed()
+def place_trade(symbol, signal):
+    reset_daily_stats()
 
     with state_lock:
         if state["paused"] or not state["auto_trade"] or state["active_trade"]:
@@ -690,7 +635,7 @@ def place_and_settle_trade(symbol, signal):
             return
         if state["losses_today"] >= MAX_LOSSES_DAY:
             state["paused"] = True
-            telegram_send("Daily loss limit reached; new trades paused.")
+            telegram_send("Daily loss limit reached; trading paused.")
             return
         if signal["score"] < state["confidence"]:
             return
@@ -725,11 +670,15 @@ def place_and_settle_trade(symbol, signal):
     telegram_send(message)
 
     try:
-        accepted, trade_id = api.buy(
-            stake, symbol, signal["direction"], expiry_minutes
-        )
-        if not accepted:
-            raise RuntimeError("Broker did not accept the order")
+        result = api.buy(stake, symbol, signal["direction"], expiry_minutes)
+        log.info("Broker buy response for %s: %r", symbol, result)
+
+        if not isinstance(result, (tuple, list)) or len(result) < 2:
+            raise RuntimeError(f"Unexpected broker buy response: {result!r}")
+
+        accepted, trade_id = result[0], result[1]
+        if not accepted or trade_id is None:
+            raise RuntimeError(f"Broker did not confirm order; response={result!r}")
 
         with state_lock:
             state["trades_today"] += 1
@@ -750,7 +699,7 @@ def place_and_settle_trade(symbol, signal):
         if losses >= MAX_LOSSES_DAY:
             with state_lock:
                 state["paused"] = True
-            telegram_send("Daily loss limit reached; new trades paused.")
+            telegram_send("Daily loss limit reached; trading paused.")
 
     except Exception as exc:
         log.exception("Trade or settlement error")
@@ -758,48 +707,33 @@ def place_and_settle_trade(symbol, signal):
             state["last_error"] = str(exc)[:300]
             state["paused"] = True
         telegram_send(
-            "Trade/settlement error. New trades paused to avoid duplicate "
-            "orders; inspect Render logs and broker history."
+            "Order was not confirmed or settlement failed. Trading paused; "
+            "check broker history before resuming."
         )
+
     finally:
         with state_lock:
             state["active_trade"] = False
 
 
-# ---------------- Scanner ----------------
-
 def scanner_loop():
-    last_market_refresh = 0.0
     pairs = []
-    last_stuck_log = 0.0
+    last_market_refresh = 0.0
 
     while True:
         try:
-            reset_daily_stats_if_needed()
+            reset_daily_stats()
 
-            connected_now = False
+            connected = False
             try:
-                connected_now = api is not None and api.check_connect()
+                connected = api is not None and api.check_connect()
             except Exception:
                 log.exception("IQ Option connection check failed")
 
-            if not connected_now:
+            if not connected:
                 with state_lock:
                     state["connected"] = False
                 start_connection_attempt()
-
-                worker_alive = (
-                    connection_thread is not None
-                    and connection_thread.is_alive()
-                )
-                if worker_alive and time.time() - last_stuck_log >= 60:
-                    last_stuck_log = time.time()
-                    with state_lock:
-                        stage = state["connection_stage"]
-                    log.warning(
-                        "IQ Option connection worker is still running at stage: %s",
-                        stage,
-                    )
                 pairs = []
                 time.sleep(SCAN_SECONDS)
                 continue
@@ -808,9 +742,14 @@ def scanner_loop():
                 state["connected"] = True
 
             if time.time() - last_market_refresh >= MARKET_REFRESH_SECONDS:
-                refreshed_pairs = get_open_binary_pairs()
-                if refreshed_pairs:
-                    pairs = refreshed_pairs
+                try:
+                    refreshed = get_open_binary_pairs()
+                except Exception:
+                    log.exception("Could not refresh open Binary/Turbo pairs")
+                    refreshed = []
+
+                if refreshed:
+                    pairs = refreshed
                     last_market_refresh = time.time()
                     log.info("Open supported Binary/Turbo pairs: %d", len(pairs))
                 else:
@@ -818,41 +757,40 @@ def scanner_loop():
                     last_market_refresh = time.time() - MARKET_REFRESH_SECONDS + 30
 
             if not pairs:
-                log.info("No supported pairs available; retrying")
                 time.sleep(SCAN_SECONDS)
                 continue
 
-            disconnected = False
             for symbol in pairs:
                 with state_lock:
                     if state["paused"]:
                         break
+
                 try:
                     signal = make_signal(symbol)
                     if not signal:
                         continue
 
+                    message = (
+                        f"{symbol} {signal['direction'].upper()} "
+                        f"score={signal['score']}/100 "
+                        f"timeframe={signal['interval']}s"
+                    )
                     with state_lock:
+                        state["last_signal"] = message
                         threshold = state["confidence"]
-                        state["last_signal"] = (
-                            f"{symbol} {signal['direction'].upper()} "
-                            f"score={signal['score']}/100 "
-                            f"timeframe={signal['interval']}s"
-                        )
 
                     if signal["score"] >= threshold:
-                        place_and_settle_trade(symbol, signal)
+                        place_trade(symbol, signal)
 
                 except ConnectionError:
                     log.exception("Connection lost while scanning %s", symbol)
                     with state_lock:
                         state["connected"] = False
-                    disconnected = True
                     break
                 except Exception:
                     log.exception("Scan failed for %s", symbol)
 
-            time.sleep(5 if disconnected else SCAN_SECONDS)
+            time.sleep(SCAN_SECONDS)
 
         except Exception as exc:
             log.exception("Scanner loop error")
@@ -862,17 +800,19 @@ def scanner_loop():
             time.sleep(10)
 
 
-# ---------------- Startup ----------------
+# ---------- Startup ----------
 
 def main():
-    start_health_server()
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("Health server listening on 0.0.0.0:%s", PORT)
+
     threading.Thread(
         target=telegram_loop,
-        daemon=True,
         name="telegram",
+        daemon=True,
     ).start()
-    with state_lock:
-        state["connection_stage"] = "Waiting for IQ Option connection worker"
+
     start_connection_attempt()
     scanner_loop()
 
