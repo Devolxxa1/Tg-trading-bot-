@@ -674,11 +674,20 @@ def place_trade(symbol, signal):
         log.info("Broker buy response for %s: %r", symbol, result)
 
         if not isinstance(result, (tuple, list)) or len(result) < 2:
-            raise RuntimeError(f"Unexpected broker buy response: {result!r}")
+            with state_lock:
+                state["last_error"] = f"Unexpected buy response: {result!r}"[:300]
+            telegram_send(f"Order not placed for {symbol}. Response: {str(result)[:300]}")
+            return
 
         accepted, trade_id = result[0], result[1]
         if not accepted or trade_id is None:
-            raise RuntimeError(f"Broker did not confirm order; response={result!r}")
+            with state_lock:
+                state["last_error"] = f"Order rejected: {result!r}"[:300]
+            telegram_send(
+                f"Order rejected for {symbol} (not paused). "
+                f"Response: {str(result)[:300]}"
+            )
+            return
 
         with state_lock:
             state["trades_today"] += 1
@@ -707,8 +716,8 @@ def place_trade(symbol, signal):
             state["last_error"] = str(exc)[:300]
             state["paused"] = True
         telegram_send(
-            "Order was not confirmed or settlement failed. Trading paused; "
-            "check broker history before resuming."
+            f"Trade/settlement error (paused). {str(exc)[:250]} "
+            "Check broker history before /resume."
         )
 
     finally:
