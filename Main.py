@@ -1,3 +1,6 @@
+Replace your entire `Main.py` with this, then commit and redeploy on Render. (This is the version that includes the digital-buy fallback for “Active not found” rejections, plus the HEAD `/health` fix.)
+
+```python
 import logging
 import math
 import os
@@ -823,6 +826,20 @@ def place_trade(symbol, signal):
         result = api.buy(broker_amount, symbol, signal["direction"], expiry_minutes)
         log.info("Broker buy response for %s: %r", symbol, result)
 
+        # Fallback: some assets are digital-only on IQ Option.
+        if isinstance(result, (tuple, list)) and len(result) >= 2 and not result[0]:
+            err_text = str(result[1]).lower() if result[1] is not None else ""
+            if "not found" in err_text or "not available" in err_text:
+                log.info("Trying digital buy fallback for %s", symbol)
+                try:
+                    d_ok, d_id = api.buy_digital_spot(
+                        symbol, broker_amount, signal["direction"], expiry_minutes
+                    )
+                    result = (d_ok, d_id)
+                    log.info("Broker digital buy response for %s: %r", symbol, result)
+                except Exception as dex:
+                    log.warning("Digital buy fallback failed for %s: %s", symbol, dex)
+
         if not isinstance(result, (tuple, list)) or len(result) < 2:
             with state_lock:
                 state["last_error"] = f"Unexpected buy response: {result!r}"[:300]
@@ -998,3 +1015,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+```
