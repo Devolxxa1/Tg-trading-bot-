@@ -45,10 +45,13 @@ BALANCE_MODE = os.getenv("IQ_BALANCE", "PRACTICE").strip().upper()
 AUTO_TRADE = env_bool("AUTO_TRADE", False)
 AUTO_TRADE_REAL = env_bool("AUTO_TRADE_REAL", False)
 
-DEFAULT_STAKE = env_float("STAKE", 1.0)
-DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", 50)))
+# Stake is configured in NGN. For PRACTICE (usually USD) we convert using NGN_PER_USD.
+DEFAULT_STAKE_NGN = env_float("STAKE_NGN", env_float("STAKE", 16000.0))
+DEFAULT_NGN_PER_USD = env_float("NGN_PER_USD", 1600.0)
+DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", 70)))
 MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", 5))
 MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", 2))
+LOSS_COOLDOWN_MINUTES = max(0, env_int("LOSS_COOLDOWN_MINUTES", 10))
 SCAN_SECONDS = max(5, env_int("SCAN_SECONDS", 10))
 CONNECT_RETRY_SECONDS = max(10, env_int("CONNECT_RETRY_SECONDS", 30))
 PORT = env_int("PORT", 10000)
@@ -61,8 +64,10 @@ if BALANCE_MODE not in {"PRACTICE", "REAL"}:
     raise ValueError("IQ_BALANCE must be PRACTICE or REAL")
 if BALANCE_MODE == "REAL" and not AUTO_TRADE_REAL:
     raise ValueError("Real mode requires AUTO_TRADE_REAL=true")
-if DEFAULT_STAKE <= 0:
-    raise ValueError("STAKE must be positive")
+if DEFAULT_STAKE_NGN <= 0:
+    raise ValueError("STAKE_NGN/STAKE must be positive")
+if DEFAULT_NGN_PER_USD <= 0:
+    raise ValueError("NGN_PER_USD must be positive")
 if not IQ_EMAIL or not IQ_PASSWORD:
     raise RuntimeError("Set IQ_EMAIL and IQ_PASSWORD in Render environment settings")
 if not TG_TOKEN or not TG_CHAT_ID:
@@ -86,9 +91,14 @@ state = {
     "connected": False,
     "connection_stage": "Not started",
     "paused": False,
-    "stake": DEFAULT_STAKE,
+    "stake_ngn": DEFAULT_STAKE_NGN,
+    "ngn_per_usd": DEFAULT_NGN_PER_USD,
     "confidence": DEFAULT_CONFIDENCE,
     "auto_trade": AUTO_TRADE,
+    "max_trades_day": MAX_TRADES_DAY,
+    "max_losses_day": MAX_LOSSES_DAY,
+    "loss_cooldown_minutes": LOSS_COOLDOWN_MINUTES,
+    "cooldown_until": 0.0,
     "active_trade": False,
     "last_signal": "No signal scanned yet",
     "last_error": "",
@@ -119,6 +129,18 @@ def reset_daily_stats():
             state["trades_today"] = 0
             state["losses_today"] = 0
             state["pnl_today"] = 0.0
+
+
+def broker_stake_amount():
+    with state_lock:
+        stake_ngn = float(state["stake_ngn"])
+        ngn_per_usd = float(state["ngn_per_usd"])
+    # Real account is NGN (per user setup). Practice is typically USD.
+    if BALANCE_MODE == "REAL":
+        return round(stake_ngn, 2), "NGN"
+    usd_amount = stake_ngn / max(ngn_per_usd, 1.0)
+    # Keep a sane precision for broker API
+    return round(usd_amount, 2), "USD"
 
 
 # ---------- Symbol mapping ----------
@@ -200,32 +222,42 @@ def telegram_send(text):
 
 def status_text():
     with state_lock:
-        return (
-            f"Connected: {state['connected']}\n"
-            f"Connection stage: {state['connection_stage']}\n"
-            f"Balance mode: {BALANCE_MODE}\n"
-            f"Auto-trade enabled: {state['auto_trade']}\n"
-            f"Paused: {state['paused']}\n"
-            f"Stake: {state['stake']}\n"
-            f"Minimum score: {state['confidence']}/100\n"
-            f"Trades today: {state['trades_today']}/{MAX_TRADES_DAY}\n"
-            f"Losses today: {state['losses_today']}/{MAX_LOSSES_DAY}\n"
-            f"Today's P/L: {state['pnl_today']:.2f}\n"
-            f"Active trade: {state['active_trade']}\n"
-            f"Supported symbols: {len(supported_symbols)}\n"
-            f"Last signal: {state['last_signal']}\n"
-            f"Last error: {state['last_error'] or 'None'}"
-        )
+        stake_ngn = state["stake_ngn"]
+        ngn_per_usd = state["ngn_per_usd"]
+        cooldown_until = state["cooldown_until"]
+        max_trades = state["max_trades_day"]
+        max_losses = state["max_losses_day"]
+        cooldown_mins = state["loss_cooldown_minutes"]
+    broker_amount, broker_currency = broker_stake_amount()
+    cooldown_left = max(0, int(cooldown_until - time.time()))
+    return (
+        f"Connected: {state['connected']}\n"
+        f"Connection stage: {state['connection_stage']}\n"
+        f"Balance mode: {BALANCE_MODE}\n"
+        f"Auto-trade enabled: {state['auto_trade']}\n"
+        f"Paused: {state['paused']}\n"
+        f"Stake: NGN {stake_ngn:,.2f} (rate {ngn_per_usd:,.2f} NGN/USD)\n"
+        f"Broker amount sent: {broker_amount:,.2f} {broker_currency}\n"
+        f"Minimum score: {state['confidence']}/100\n"
+        f"Trades today: {state['trades_today']}/{max_trades}\n"
+        f"Losses today: {state['losses_today']}/{max_losses}\n"
+        f"Loss cooldown: {cooldown_mins} min (left: {cooldown_left}s)\n"
+        f"Today's P/L: {state['pnl_today']:.2f}\n"
+        f"Active trade: {state['active_trade']}\n"
+        f"Supported symbols: {len(supported_symbols)}\n"
+        f"Last signal: {state['last_signal']}\n"
+        f"Last error: {state['last_error'] or 'None'}"
+    )
 
 
 def parse_amount(value):
-    return float(re.sub(r"[$%,]", "", value.strip()))
+    return float(re.sub(r"[$%,,\sNnAaIiRr]", "", value.strip()))
 
 
 def handle_command(text):
     parts = text.strip().split()
     if not parts:
-        return "Commands: /status /stats /stake /confidence /signal /pause /resume"
+        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /cooldown /confidence /autotrade /signal /pause /resume"
 
     command = parts[0].split("@", 1)[0].lower()
     args = parts[1:]
@@ -233,8 +265,15 @@ def handle_command(text):
     if command in {"/start", "/help"}:
         return (
             "Commands:\n"
-            "/status\n/stats\n/stake [amount|reset]\n"
-            "/confidence [0-100]\n/signal\n/pause\n/resume"
+            "/status\n/stats\n/signal\n"
+            "/stake <ngn_amount>\n"
+            "/rate <ngn_per_usd>\n"
+            "/maxtrades <n>\n"
+            "/maxlosses <n>\n"
+            "/cooldown <minutes>\n"
+            "/confidence <0-100>\n"
+            "/autotrade <on|off>\n"
+            "/pause\n/resume"
         )
 
     if command == "/status":
@@ -245,8 +284,8 @@ def handle_command(text):
         with state_lock:
             return (
                 f"UTC day: {state['day']}\n"
-                f"Trades: {state['trades_today']}/{MAX_TRADES_DAY}\n"
-                f"Losses: {state['losses_today']}/{MAX_LOSSES_DAY}\n"
+                f"Trades: {state['trades_today']}/{state['max_trades_day']}\n"
+                f"Losses: {state['losses_today']}/{state['max_losses_day']}\n"
                 f"P/L: {state['pnl_today']:.2f}"
             )
 
@@ -257,20 +296,85 @@ def handle_command(text):
     if command == "/stake":
         if not args:
             with state_lock:
-                return f"Stake: {state['stake']}"
-        if args[0].lower() == "reset":
-            with state_lock:
-                state["stake"] = DEFAULT_STAKE
-            return f"Stake reset to {DEFAULT_STAKE}"
+                stake_ngn = state["stake_ngn"]
+            broker_amount, broker_currency = broker_stake_amount()
+            return (
+                f"Stake: NGN {stake_ngn:,.2f}\n"
+                f"Broker amount sent: {broker_amount:,.2f} {broker_currency}"
+            )
         try:
             amount = parse_amount(args[0])
             if not math.isfinite(amount) or amount <= 0:
-                return "Stake must be a positive number."
+                return "Stake must be a positive number (NGN)."
             with state_lock:
-                state["stake"] = amount
-            return f"Stake set to {amount}"
+                state["stake_ngn"] = amount
+            broker_amount, broker_currency = broker_stake_amount()
+            return (
+                f"Stake set to NGN {amount:,.2f}.\n"
+                f"Broker amount sent: {broker_amount:,.2f} {broker_currency}"
+            )
         except ValueError:
-            return "Usage: /stake <amount>"
+            return "Usage: /stake <ngn_amount>"
+
+    if command == "/rate":
+        if not args:
+            with state_lock:
+                return f"Rate: {state['ngn_per_usd']:,.2f} NGN per 1 USD"
+        try:
+            rate = parse_amount(args[0])
+            if not math.isfinite(rate) or rate <= 0:
+                return "Rate must be a positive number."
+            with state_lock:
+                state["ngn_per_usd"] = rate
+            broker_amount, broker_currency = broker_stake_amount()
+            return (
+                f"Rate set to {rate:,.2f} NGN/USD.\n"
+                f"Broker amount now: {broker_amount:,.2f} {broker_currency}"
+            )
+        except ValueError:
+            return "Usage: /rate <ngn_per_usd>"
+
+    if command == "/maxtrades":
+        if not args:
+            with state_lock:
+                return f"Max trades/day: {state['max_trades_day']}"
+        try:
+            value = int(parse_amount(args[0]))
+            if value < 1 or value > 500:
+                return "Max trades must be between 1 and 500."
+            with state_lock:
+                state["max_trades_day"] = value
+            return f"Max trades/day set to {value}."
+        except ValueError:
+            return "Usage: /maxtrades <number>"
+
+    if command == "/maxlosses":
+        if not args:
+            with state_lock:
+                return f"Max losses/day: {state['max_losses_day']}"
+        try:
+            value = int(parse_amount(args[0]))
+            if value < 1 or value > 500:
+                return "Max losses must be between 1 and 500."
+            with state_lock:
+                state["max_losses_day"] = value
+            return f"Max losses/day set to {value}."
+        except ValueError:
+            return "Usage: /maxlosses <number>"
+
+    if command == "/cooldown":
+        if not args:
+            with state_lock:
+                return f"Loss cooldown: {state['loss_cooldown_minutes']} minutes"
+        try:
+            value = int(parse_amount(args[0]))
+            if value < 0 or value > 1440:
+                return "Cooldown must be between 0 and 1440 minutes."
+            with state_lock:
+                state["loss_cooldown_minutes"] = value
+            return f"Loss cooldown set to {value} minutes."
+        except ValueError:
+            return "Usage: /cooldown <minutes>"
 
     if command == "/confidence":
         if not args:
@@ -278,7 +382,7 @@ def handle_command(text):
                 return f"Minimum score: {state['confidence']}/100"
         try:
             value = parse_amount(args[0])
-            if not math.isfinite(value) or not value.is_integer():
+            if not math.isfinite(value) or not float(value).is_integer():
                 return "Confidence must be a whole number from 0 to 100."
             value = int(value)
             if not 0 <= value <= 100:
@@ -288,6 +392,21 @@ def handle_command(text):
             return f"Minimum score set to {value}/100"
         except ValueError:
             return "Usage: /confidence <0-100>"
+
+    if command == "/autotrade":
+        if not args:
+            with state_lock:
+                return f"Auto-trade: {state['auto_trade']}"
+        value = args[0].lower()
+        if value in {"on", "true", "1", "yes"}:
+            with state_lock:
+                state["auto_trade"] = True
+            return "Auto-trade enabled."
+        if value in {"off", "false", "0", "no"}:
+            with state_lock:
+                state["auto_trade"] = False
+            return "Auto-trade disabled."
+        return "Usage: /autotrade <on|off>"
 
     if command == "/pause":
         with state_lock:
@@ -546,7 +665,10 @@ def score_candles(candles, interval, higher_direction=None):
         score += int(20 * min(body_strength, 1.0))
 
     if higher_direction:
-        score += 10 if direction == higher_direction else -15
+        if direction == higher_direction:
+            score += 10
+        else:
+            return None  # reject trades against 5m direction
 
     return {
         "direction": direction,
@@ -609,20 +731,35 @@ def make_signal(symbol):
     candle_sets = {interval: get_candles(symbol, interval) for interval in TIMEFRAMES}
 
     five_min = score_candles(candle_sets[300], 300)
-    higher_direction = five_min["direction"] if five_min else None
+    one_min = score_candles(candle_sets[60], 60)
+    two_min = score_candles(candle_sets[120], 120)
+    if not five_min:
+        return None
 
+    # Require 5m trend alignment and multi-timeframe agreement for higher quality.
     candidates = []
-    for interval in TIMEFRAMES:
-        confirmation = higher_direction if interval in (60, 120) else None
-        result = score_candles(
-            candle_sets[interval],
-            interval,
-            higher_direction=confirmation,
+    for result in (one_min, two_min, five_min):
+        if not result:
+            continue
+        if result["direction"] != five_min["direction"]:
+            continue
+        agrees = sum(
+            1 for r in (one_min, two_min, five_min)
+            if r and r["direction"] == result["direction"]
         )
-        if result:
-            candidates.append(result)
+        adjusted = dict(result)
+        adjusted["agreement"] = agrees
+        adjusted["score"] = min(100, result["score"] + (agrees - 1) * 5)
+        candidates.append(adjusted)
 
-    return max(candidates, key=lambda x: x["score"]) if candidates else None
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda x: (x["agreement"], x["score"]), reverse=True)
+    best = candidates[0]
+    if best["agreement"] < 2:
+        return None
+    return best
 
 
 def place_trade(symbol, signal):
@@ -631,11 +768,14 @@ def place_trade(symbol, signal):
     with state_lock:
         if state["paused"] or not state["auto_trade"] or state["active_trade"]:
             return
-        if state["trades_today"] >= MAX_TRADES_DAY:
+        if state["trades_today"] >= state["max_trades_day"]:
             return
-        if state["losses_today"] >= MAX_LOSSES_DAY:
+        if state["losses_today"] >= state["max_losses_day"]:
             state["paused"] = True
             telegram_send("Daily loss limit reached; trading paused.")
+            return
+        now_ts = time.time()
+        if now_ts < state["cooldown_until"]:
             return
         if signal["score"] < state["confidence"]:
             return
@@ -643,8 +783,10 @@ def place_trade(symbol, signal):
             state["paused"] = True
             return
 
-        stake = state["stake"]
         state["active_trade"] = True
+
+    broker_amount, broker_currency = broker_stake_amount()
+    stake_ngn = state["stake_ngn"]
 
     expiry_minutes = signal["interval"] // 60
     if expiry_minutes not in (1, 2, 5):
@@ -661,16 +803,17 @@ def place_trade(symbol, signal):
 
     message = (
         f"Signal: {symbol} {signal['direction'].upper()} "
-        f"score={signal['score']}/100, analysis={signal['interval']}s, "
-        f"expiry={expiry_minutes}m, RSI={signal['rsi']}"
+        f"score={signal['score']}/100, agreement={signal.get('agreement', 0)}/3, "
+        f"analysis={signal['interval']}s, expiry={expiry_minutes}m, RSI={signal['rsi']}\n"
+        f"Stake: NGN {stake_ngn:,.2f} -> {broker_amount:,.2f} {broker_currency}"
     )
-    log.info(message)
+    log.info(message.replace("\n", " | "))
     with state_lock:
         state["last_signal"] = message
     telegram_send(message)
 
     try:
-        result = api.buy(stake, symbol, signal["direction"], expiry_minutes)
+        result = api.buy(broker_amount, symbol, signal["direction"], expiry_minutes)
         log.info("Broker buy response for %s: %r", symbol, result)
 
         if not isinstance(result, (tuple, list)) or len(result) < 2:
@@ -698,14 +841,17 @@ def place_trade(symbol, signal):
             state["pnl_today"] += pnl
             if pnl < 0:
                 state["losses_today"] += 1
+                cooldown_minutes = state["loss_cooldown_minutes"]
+                state["cooldown_until"] = time.time() + (cooldown_minutes * 60)
             losses = state["losses_today"]
+            max_losses = state["max_losses_day"]
 
         telegram_send(
             f"Trade settled: {symbol}; reported P/L={pnl:.2f}. "
-            f"Daily losses={losses}/{MAX_LOSSES_DAY}"
+            f"Daily losses={losses}/{max_losses}"
         )
 
-        if losses >= MAX_LOSSES_DAY:
+        if losses >= max_losses:
             with state_lock:
                 state["paused"] = True
             telegram_send("Daily loss limit reached; trading paused.")
@@ -769,35 +915,52 @@ def scanner_loop():
                 time.sleep(SCAN_SECONDS)
                 continue
 
-            for symbol in pairs:
-                with state_lock:
-                    if state["paused"]:
+            best_signal = None
+            best_symbol = None
+            with state_lock:
+                threshold = state["confidence"]
+                paused = state["paused"]
+                cooldown_active = time.time() < state["cooldown_until"]
+
+            if not paused and not cooldown_active:
+                for symbol in pairs:
+                    with state_lock:
+                        if state["paused"] or time.time() < state["cooldown_until"]:
+                            break
+                    try:
+                        signal = make_signal(symbol)
+                        if not signal or signal["score"] < threshold:
+                            continue
+
+                        message = (
+                            f"{symbol} {signal['direction'].upper()} "
+                            f"score={signal['score']}/100 "
+                            f"agree={signal.get('agreement',0)}/3 "
+                            f"timeframe={signal['interval']}s"
+                        )
+                        with state_lock:
+                            state["last_signal"] = message
+
+                        if (
+                            best_signal is None
+                            or (signal.get("agreement", 0), signal["score"])
+                            > (best_signal.get("agreement", 0), best_signal["score"])
+                        ):
+                            best_signal = signal
+                            best_symbol = symbol
+
+                    except ConnectionError:
+                        log.exception("Connection lost while scanning %s", symbol)
+                        with state_lock:
+                            state["connected"] = False
+                        best_signal = None
+                        best_symbol = None
                         break
+                    except Exception:
+                        log.exception("Scan failed for %s", symbol)
 
-                try:
-                    signal = make_signal(symbol)
-                    if not signal:
-                        continue
-
-                    message = (
-                        f"{symbol} {signal['direction'].upper()} "
-                        f"score={signal['score']}/100 "
-                        f"timeframe={signal['interval']}s"
-                    )
-                    with state_lock:
-                        state["last_signal"] = message
-                        threshold = state["confidence"]
-
-                    if signal["score"] >= threshold:
-                        place_trade(symbol, signal)
-
-                except ConnectionError:
-                    log.exception("Connection lost while scanning %s", symbol)
-                    with state_lock:
-                        state["connected"] = False
-                    break
-                except Exception:
-                    log.exception("Scan failed for %s", symbol)
+                if best_signal and best_symbol:
+                    place_trade(best_symbol, best_signal)
 
             time.sleep(SCAN_SECONDS)
 
