@@ -1,4 +1,10 @@
-Replace your entire `Main.py` with this, then commit and redeploy on Render. (This is the version that includes the digital-buy fallback for “Active not found” rejections, plus the HEAD `/health` fix.)
+You accidentally pasted my instruction sentence into `Main.py` (that’s what line 1 shows). 
+
+Fix:
+1. Open `Main.py` on GitHub (edit).
+2. Delete everything in the file.
+3. Copy/paste **only** the code below (the first line must be `import logging` and the last line must be `main()`).
+4. Commit and redeploy.
 
 ```python
 import logging
