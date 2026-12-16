@@ -455,7 +455,7 @@ def telegram_loop():
 # ---------- Render health endpoint ----------
 
 class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _handle(self, send_body=True):
         if self.path not in {"/", "/health", "/stats"}:
             self.send_error(404)
             return
@@ -480,7 +480,14 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if send_body:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._handle(send_body=True)
+
+    def do_HEAD(self):
+        self._handle(send_body=False)
 
     def log_message(self, *_args):
         return
