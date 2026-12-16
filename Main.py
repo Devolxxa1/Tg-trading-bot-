@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import os
@@ -59,6 +60,13 @@ PORT = env_int("PORT", 10000)
 TIMEFRAMES = (60, 120, 300)
 CANDLE_COUNT = 80
 MARKET_REFRESH_SECONDS = 300
+LOSS_BLACKLIST_DAYS = max(1, env_int("LOSS_BLACKLIST_DAYS", 7))
+NOT_FOUND_BLACKLIST_HOURS = max(1, env_int("NOT_FOUND_BLACKLIST_HOURS", 24))
+MAX_CONSECUTIVE_FAILURES = max(1, env_int("MAX_CONSECUTIVE_FAILURES", 3))
+MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", 0.25)  # avg candle range % of price
+MAX_LAST_CANDLE_SPIKE = env_float("MAX_LAST_CANDLE_SPIKE", 2.2)
+MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", 6))  # direction flips in recent candles
+KNOWLEDGE_FILE = os.getenv("KNOWLEDGE_FILE", "bot_knowledge.json")
 
 if BALANCE_MODE not in {"PRACTICE", "REAL"}:
     raise ValueError("IQ_BALANCE must be PRACTICE or REAL")
@@ -68,6 +76,8 @@ if DEFAULT_STAKE_NGN <= 0:
     raise ValueError("STAKE_NGN/STAKE must be positive")
 if DEFAULT_NGN_PER_USD <= 0:
     raise ValueError("NGN_PER_USD must be positive")
+if MAX_VOLATILITY_PCT <= 0:
+    raise ValueError("MAX_VOLATILITY_PCT must be positive")
 if not IQ_EMAIL or not IQ_PASSWORD:
     raise RuntimeError("Set IQ_EMAIL and IQ_PASSWORD in Render environment settings")
 if not TG_TOKEN or not TG_CHAT_ID:
@@ -99,12 +109,14 @@ state = {
     "max_losses_day": MAX_LOSSES_DAY,
     "loss_cooldown_minutes": LOSS_COOLDOWN_MINUTES,
     "cooldown_until": 0.0,
+    "max_volatility_pct": MAX_VOLATILITY_PCT,
     "active_trade": False,
     "last_signal": "No signal scanned yet",
     "last_error": "",
     "trades_today": 0,
     "losses_today": 0,
     "pnl_today": 0.0,
+    "consecutive_failures": 0,
     "day": datetime.now(timezone.utc).date().isoformat(),
 }
 
@@ -113,6 +125,8 @@ supported_symbols = set()
 connection_thread = None
 next_connection_attempt = 0.0
 seen_entries = set()
+pair_blacklist = {}  # symbol -> {"until": ts, "reason": str}
+failure_memory = []  # list of {"time": ..., "reason": ..., "symbol": ...}
 
 
 def set_stage(stage):
@@ -162,6 +176,85 @@ def run_with_timeout(func, seconds, *args, **kwargs):
     if "exc" in error:
         raise error["exc"]
     return result.get("value")
+
+
+def load_knowledge():
+    global pair_blacklist, failure_memory
+    try:
+        if not os.path.exists(KNOWLEDGE_FILE):
+            return
+        with open(KNOWLEDGE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        pair_blacklist = data.get("pair_blacklist", {}) or {}
+        failure_memory = data.get("failure_memory", []) or []
+        # drop expired entries
+        now_ts = time.time()
+        pair_blacklist = {
+            k: v for k, v in pair_blacklist.items()
+            if isinstance(v, dict) and float(v.get("until", 0)) > now_ts
+        }
+        log.info(
+            "Loaded knowledge: %d blacklisted pairs, %d failure notes",
+            len(pair_blacklist),
+            len(failure_memory),
+        )
+    except Exception:
+        log.exception("Failed to load knowledge file")
+
+
+def save_knowledge():
+    try:
+        data = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "pair_blacklist": pair_blacklist,
+            "failure_memory": failure_memory[-50:],
+        }
+        with open(KNOWLEDGE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        log.exception("Failed to save knowledge file")
+
+
+def blacklist_pair(symbol, minutes, reason):
+    until = time.time() + (minutes * 60)
+    pair_blacklist[symbol] = {
+        "until": until,
+        "reason": reason,
+        "until_iso": datetime.fromtimestamp(until, tz=timezone.utc).isoformat(),
+    }
+    save_knowledge()
+
+
+def is_blacklisted(symbol):
+    item = pair_blacklist.get(symbol)
+    if not item:
+        return False
+    if float(item.get("until", 0)) <= time.time():
+        pair_blacklist.pop(symbol, None)
+        save_knowledge()
+        return False
+    return True
+
+
+def record_failure(reason, symbol=""):
+    with state_lock:
+        state["consecutive_failures"] += 1
+        failures = state["consecutive_failures"]
+        state["last_error"] = reason[:300]
+    failure_memory.append(
+        {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "symbol": symbol,
+            "reason": reason[:500],
+        }
+    )
+    save_knowledge()
+    return failures
+
+
+def clear_consecutive_failures():
+    with state_lock:
+        state["consecutive_failures"] = 0
 
 
 # ---------- Symbol mapping ----------
@@ -249,6 +342,8 @@ def status_text():
         max_trades = state["max_trades_day"]
         max_losses = state["max_losses_day"]
         cooldown_mins = state["loss_cooldown_minutes"]
+        consecutive_failures = state["consecutive_failures"]
+        max_vol = state["max_volatility_pct"]
     broker_amount, broker_currency = broker_stake_amount()
     cooldown_left = max(0, int(cooldown_until - time.time()))
     return (
@@ -260,9 +355,12 @@ def status_text():
         f"Stake: NGN {stake_ngn:,.2f} (rate {ngn_per_usd:,.2f} NGN/USD)\n"
         f"Broker amount sent: {broker_amount:,.2f} {broker_currency}\n"
         f"Minimum score: {state['confidence']}/100\n"
+        f"Max volatility: {max_vol:.3f}% avg range\n"
         f"Trades today: {state['trades_today']}/{max_trades}\n"
         f"Losses today: {state['losses_today']}/{max_losses}\n"
         f"Loss cooldown: {cooldown_mins} min (left: {cooldown_left}s)\n"
+        f"Consecutive failures: {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}\n"
+        f"Blacklisted pairs: {len(pair_blacklist)}\n"
         f"Today's P/L: {state['pnl_today']:.2f}\n"
         f"Active trade: {state['active_trade']}\n"
         f"Supported symbols: {len(supported_symbols)}\n"
@@ -278,7 +376,7 @@ def parse_amount(value):
 def handle_command(text):
     parts = text.strip().split()
     if not parts:
-        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /cooldown /confidence /autotrade /signal /pause /resume"
+        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /cooldown /confidence /volatility /autotrade /signal /knowledge /blacklist /clearblacklist /pause /resume"
 
     command = parts[0].split("@", 1)[0].lower()
     args = parts[1:]
@@ -286,13 +384,14 @@ def handle_command(text):
     if command in {"/start", "/help"}:
         return (
             "Commands:\n"
-            "/status\n/stats\n/signal\n"
+            "/status\n/stats\n/signal\n/knowledge\n/blacklist\n/clearblacklist\n"
             "/stake <ngn_amount>\n"
             "/rate <ngn_per_usd>\n"
             "/maxtrades <n>\n"
             "/maxlosses <n>\n"
             "/cooldown <minutes>\n"
             "/confidence <0-100>\n"
+            "/volatility <percent>\n"
             "/autotrade <on|off>\n"
             "/pause\n/resume"
         )
@@ -313,6 +412,31 @@ def handle_command(text):
     if command == "/signal":
         with state_lock:
             return state["last_signal"]
+
+    if command == "/knowledge":
+        if not failure_memory:
+            return "No failure knowledge saved yet."
+        last = failure_memory[-5:]
+        lines = ["Recent failure knowledge:"]
+        for item in last:
+            lines.append(f"- {item.get('time','')}: {item.get('symbol','')} {item.get('reason','')}"[:350])
+        return "\n".join(lines)
+
+    if command == "/blacklist":
+        now_ts = time.time()
+        active = [(s, v) for s, v in pair_blacklist.items() if float(v.get("until", 0)) > now_ts]
+        if not active:
+            return "No active blacklisted pairs."
+        lines = [f"Blacklisted pairs ({len(active)}):"]
+        for symbol, item in sorted(active)[:20]:
+            mins_left = int((float(item.get("until", 0)) - now_ts) / 60)
+            lines.append(f"- {symbol}: {mins_left} min left ({item.get('reason','')})"[:300])
+        return "\n".join(lines)
+
+    if command == "/clearblacklist":
+        pair_blacklist.clear()
+        save_knowledge()
+        return "Blacklist cleared."
 
     if command == "/stake":
         if not args:
@@ -414,6 +538,20 @@ def handle_command(text):
         except ValueError:
             return "Usage: /confidence <0-100>"
 
+    if command == "/volatility":
+        if not args:
+            with state_lock:
+                return f"Max volatility: {state['max_volatility_pct']:.3f}% avg candle range"
+        try:
+            value = parse_amount(args[0])
+            if not math.isfinite(value) or value <= 0 or value > 10:
+                return "Volatility must be > 0 and <= 10 (percent). Lower = stricter."
+            with state_lock:
+                state["max_volatility_pct"] = value
+            return f"Max volatility set to {value:.3f}%."
+        except ValueError:
+            return "Usage: /volatility <percent>"
+
     if command == "/autotrade":
         if not args:
             with state_lock:
@@ -493,6 +631,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     f"trades_today={state['trades_today']}\n"
                     f"losses_today={state['losses_today']}\n"
                     f"pnl_today={state['pnl_today']:.2f}\n"
+                    f"consecutive_failures={state['consecutive_failures']}\n"
+                    f"blacklisted_pairs={len(pair_blacklist)}\n"
                     f"last_error={state['last_error'][:300]}\n"
                 )
 
@@ -573,7 +713,7 @@ def connection_worker():
         )
         telegram_send(
             f"IQ Option connected in {BALANCE_MODE} mode. "
-            f"Valid symbols: {len(symbols)}."
+            f"Valid symbols: {len(symbols)}. Blacklisted pairs: {len(pair_blacklist)}."
         )
 
     except Exception as exc:
@@ -646,6 +786,52 @@ def closed_candles(candles, interval):
     return sorted(result, key=lambda c: int(c.get("from", c.get("at", 0))))
 
 
+def is_unstable_market(opens, closes, highs, lows):
+    if len(closes) < 20:
+        return True, "not enough candles"
+
+    ranges = [max(h - l, 0.0) for h, l in zip(highs, lows)]
+    recent_ranges = ranges[-20:]
+    avg_range = sum(recent_ranges) / len(recent_ranges)
+    last_close = closes[-1]
+    if last_close <= 0:
+        return True, "invalid price"
+
+    avg_range_pct = (avg_range / last_close) * 100.0
+    with state_lock:
+        max_vol = float(state["max_volatility_pct"])
+
+    if avg_range_pct > max_vol:
+        return True, f"volatile avg range {avg_range_pct:.3f}% > {max_vol:.3f}%"
+
+    last_range = ranges[-1]
+    if avg_range > 0 and (last_range / avg_range) > MAX_LAST_CANDLE_SPIKE:
+        return True, "last candle spike"
+
+    # Choppy/unstable: too many direction flips in recent candles.
+    flips = 0
+    prev_dir = None
+    for o, c in zip(opens[-12:], closes[-12:]):
+        d = "up" if c >= o else "down"
+        if prev_dir and d != prev_dir:
+            flips += 1
+        prev_dir = d
+    if flips >= MAX_CHOP_FLIPS:
+        return True, f"choppy flips {flips}"
+
+    # Avoid very tiny bodies with big wicks (indecision/noise).
+    noisy = 0
+    for o, c, h, l in zip(opens[-10:], closes[-10:], highs[-10:], lows[-10:]):
+        rng = max(h - l, 1e-12)
+        body = abs(c - o)
+        if (body / rng) < 0.2:
+            noisy += 1
+    if noisy >= 7:
+        return True, "noisy indecision candles"
+
+    return False, ""
+
+
 def score_candles(candles, interval, higher_direction=None):
     candles = closed_candles(candles, interval)
     if len(candles) < 30:
@@ -657,6 +843,10 @@ def score_candles(candles, interval, higher_direction=None):
         highs = [float(c.get("max", c.get("high"))) for c in candles]
         lows = [float(c.get("min", c.get("low"))) for c in candles]
     except (KeyError, TypeError, ValueError):
+        return None
+
+    unstable, _reason = is_unstable_market(opens, closes, highs, lows)
+    if unstable:
         return None
 
     fast = ema(closes[-40:], 8)
@@ -737,7 +927,7 @@ def get_open_binary_pairs():
                 continue
 
             symbol = normalize_symbol(active.get("name"))
-            if symbol and symbol in supported_symbols:
+            if symbol and symbol in supported_symbols and not is_blacklisted(symbol):
                 pairs.add(symbol)
 
     return sorted(pairs)
@@ -814,7 +1004,8 @@ def place_trade(symbol, signal):
         state["active_trade"] = True
 
     broker_amount, broker_currency = broker_stake_amount()
-    stake_ngn = state["stake_ngn"]
+    with state_lock:
+        stake_ngn = state["stake_ngn"]
 
     expiry_minutes = signal["interval"] // 60
     if expiry_minutes not in (1, 2, 5):
@@ -866,38 +1057,63 @@ def place_trade(symbol, signal):
                     log.warning("Digital buy fallback failed for %s: %s", symbol, dex)
 
         if not isinstance(result, (tuple, list)) or len(result) < 2:
-            with state_lock:
-                state["last_error"] = f"Unexpected buy response: {result!r}"[:300]
+            failures = record_failure(f"Unexpected buy response: {result!r}", symbol)
             telegram_send(f"Order not placed for {symbol}. Response: {str(result)[:300]}")
+            if failures >= MAX_CONSECUTIVE_FAILURES:
+                telegram_send(
+                    f"Bot failed {failures} times in a row. Saving knowledge and restarting."
+                )
+                os._exit(1)
             return
 
         accepted, trade_id = result[0], result[1]
         if not accepted or trade_id is None:
-            with state_lock:
-                state["last_error"] = f"Order rejected: {result!r}"[:300]
+            err_text = str(result[1]).lower() if result[1] is not None else str(result).lower()
+            if "not found" in err_text or "not available" in err_text:
+                blacklist_pair(symbol, NOT_FOUND_BLACKLIST_HOURS * 60, f"Rejected: {result[1]}")
+                telegram_send(
+                    f"Order rejected for {symbol}; blacklisted {NOT_FOUND_BLACKLIST_HOURS}h. "
+                    f"Response: {str(result)[:300]}"
+                )
+                clear_consecutive_failures()
+                return
+
+            failures = record_failure(f"Order rejected: {result!r}", symbol)
             telegram_send(
                 f"Order rejected for {symbol} (not paused). "
                 f"Response: {str(result)[:300]}"
             )
+            if failures >= MAX_CONSECUTIVE_FAILURES:
+                telegram_send(
+                    f"Bot failed {failures} times in a row. Saving knowledge and restarting."
+                )
+                os._exit(1)
             return
 
+        clear_consecutive_failures()
         with state_lock:
             state["trades_today"] += 1
         telegram_send(f"Order accepted for {symbol}; trade ID: {trade_id}")
 
-        pnl = float(run_with_timeout(api.check_win_v3, 300, trade_id))
+        pnl = float(run_with_timeout(api.check_win_v3, 600, trade_id))
         with state_lock:
             state["pnl_today"] += pnl
             if pnl < 0:
                 state["losses_today"] += 1
                 cooldown_minutes = state["loss_cooldown_minutes"]
                 state["cooldown_until"] = time.time() + (cooldown_minutes * 60)
-            losses = state["losses_today"]
-            max_losses = state["max_losses_day"]
+                losses = state["losses_today"]
+                max_losses = state["max_losses_day"]
+                blacklist_pair(symbol, LOSS_BLACKLIST_DAYS * 24 * 60, f"Loss P/L {pnl:.2f}")
+                loss_note = f" (pair blacklisted {LOSS_BLACKLIST_DAYS} days)"
+            else:
+                losses = state["losses_today"]
+                max_losses = state["max_losses_day"]
+                loss_note = ""
 
         telegram_send(
             f"Trade settled: {symbol}; reported P/L={pnl:.2f}. "
-            f"Daily losses={losses}/{max_losses}"
+            f"Daily losses={losses}/{max_losses}{loss_note}"
         )
 
         if losses >= max_losses:
@@ -907,13 +1123,19 @@ def place_trade(symbol, signal):
 
     except Exception as exc:
         log.exception("Trade or settlement error")
+        failures = record_failure(f"Trade/settlement error: {exc}", symbol)
         with state_lock:
-            state["last_error"] = str(exc)[:300]
             state["paused"] = True
         telegram_send(
             f"Trade/settlement error (paused). {str(exc)[:250]} "
+            f"Failures in a row: {failures}/{MAX_CONSECUTIVE_FAILURES}. "
             "Check broker history before /resume."
         )
+        if failures >= MAX_CONSECUTIVE_FAILURES:
+            telegram_send(
+                "3 failures in a row reached. Knowledge saved to bot_knowledge.json. Restarting now."
+            )
+            os._exit(1)
 
     finally:
         with state_lock:
@@ -976,6 +1198,8 @@ def scanner_loop():
                     with state_lock:
                         if state["paused"] or time.time() < state["cooldown_until"]:
                             break
+                    if is_blacklisted(symbol):
+                        continue
                     try:
                         signal = make_signal(symbol)
                         if not signal or signal["score"] < threshold:
@@ -1024,6 +1248,7 @@ def scanner_loop():
 # ---------- Startup ----------
 
 def main():
+    load_knowledge()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log.info("Health server listening on 0.0.0.0:%s", PORT)
