@@ -143,6 +143,27 @@ def broker_stake_amount():
     return round(usd_amount, 2), "USD"
 
 
+def run_with_timeout(func, seconds, *args, **kwargs):
+    """Run a broker call with a timeout so a stuck websocket call can't freeze the bot."""
+    result = {}
+    error = {}
+
+    def target():
+        try:
+            result["value"] = func(*args, **kwargs)
+        except Exception as exc:
+            error["exc"] = exc
+
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TimeoutError(f"{getattr(func, '__name__', 'call')} timed out after {seconds}s")
+    if "exc" in error:
+        raise error["exc"]
+    return result.get("value")
+
+
 # ---------- Symbol mapping ----------
 
 def normalize_symbol(name):
@@ -820,7 +841,7 @@ def place_trade(symbol, signal):
     telegram_send(message)
 
     try:
-        result = api.buy(broker_amount, symbol, signal["direction"], expiry_minutes)
+        result = run_with_timeout(api.buy, 20, broker_amount, symbol, signal["direction"], expiry_minutes)
         log.info("Broker buy response for %s: %r", symbol, result)
 
         # Fallback: some assets are digital-only on IQ Option.
@@ -829,11 +850,18 @@ def place_trade(symbol, signal):
             if "not found" in err_text or "not available" in err_text:
                 log.info("Trying digital buy fallback for %s", symbol)
                 try:
-                    d_ok, d_id = api.buy_digital_spot(
-                        symbol, broker_amount, signal["direction"], expiry_minutes
-                    )
-                    result = (d_ok, d_id)
-                    log.info("Broker digital buy response for %s: %r", symbol, result)
+                    if hasattr(api, "buy_digital_spot"):
+                        result = run_with_timeout(
+                            api.buy_digital_spot,
+                            20,
+                            symbol,
+                            broker_amount,
+                            signal["direction"],
+                            expiry_minutes,
+                        )
+                        log.info("Broker digital buy response for %s: %r", symbol, result)
+                    else:
+                        log.info("Digital buy fallback unavailable: buy_digital_spot not supported")
                 except Exception as dex:
                     log.warning("Digital buy fallback failed for %s: %s", symbol, dex)
 
@@ -857,7 +885,7 @@ def place_trade(symbol, signal):
             state["trades_today"] += 1
         telegram_send(f"Order accepted for {symbol}; trade ID: {trade_id}")
 
-        pnl = float(api.check_win_v3(trade_id))
+        pnl = float(run_with_timeout(api.check_win_v3, 300, trade_id))
         with state_lock:
             state["pnl_today"] += pnl
             if pnl < 0:
