@@ -70,9 +70,11 @@ MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", 0.12)  # avg candle range %
 MAX_LAST_CANDLE_SPIKE = env_float("MAX_LAST_CANDLE_SPIKE", 1.8)
 MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", 5))  # direction flips in recent candles
 FOCUS_PAIRS_MAX = max(1, env_int("FOCUS_PAIRS_MAX", 6))
-FOCUS_REFRESH_SECONDS = max(30, env_int("FOCUS_REFRESH_SECONDS", 180))
+FOCUS_REFRESH_MIN_SECONDS = max(60, env_int("FOCUS_REFRESH_MIN_SECONDS", 300))   # 5 min
+FOCUS_REFRESH_MAX_SECONDS = max(FOCUS_REFRESH_MIN_SECONDS, env_int("FOCUS_REFRESH_MAX_SECONDS", 600))  # 10 min
 DISCOVERY_BATCH_SIZE = max(FOCUS_PAIRS_MAX, env_int("DISCOVERY_BATCH_SIZE", 18))
 MAX_PAIR_MISSES = max(1, env_int("MAX_PAIR_MISSES", 2))
+DEFAULT_TG_VERBOSE = env_bool("TG_VERBOSE", False)
 KNOWLEDGE_FILE = os.getenv("KNOWLEDGE_FILE", "bot_knowledge.json")
 
 if BALANCE_MODE not in {"PRACTICE", "REAL"}:
@@ -118,6 +120,7 @@ state = {
     "loss_cooldown_minutes": LOSS_COOLDOWN_MINUTES,
     "cooldown_until": 0.0,
     "max_volatility_pct": MAX_VOLATILITY_PCT,
+    "tg_verbose": DEFAULT_TG_VERBOSE,
     "active_trade": False,
     "last_signal": "No signal scanned yet",
     "last_error": "",
@@ -139,6 +142,7 @@ symbol_stats = {}  # symbol -> {"wins":0,"losses":0,"rejects":0,"last_reason":""
 focus_pairs = []  # current watched pairs
 focus_meta = {}  # symbol -> {"score":0,"agreement":0,"reason":"","updated":ts}
 last_focus_refresh = 0.0
+next_focus_shift_at = 0.0
 
 
 def set_stage(stage):
@@ -403,8 +407,10 @@ def status_text():
         consecutive_failures = state["consecutive_failures"]
         max_vol = state["max_volatility_pct"]
         min_agreement = state["min_agreement"]
+        tg_verbose = state["tg_verbose"]
     broker_amount, broker_currency = broker_stake_amount()
     cooldown_left = max(0, int(cooldown_until - time.time()))
+    shift_left = max(0, int(next_focus_shift_at - time.time()))
     focus_line = ", ".join(focus_pairs[:FOCUS_PAIRS_MAX]) if focus_pairs else "None"
     return (
         f"Connected: {state['connected']}\n"
@@ -412,12 +418,14 @@ def status_text():
         f"Balance mode: {BALANCE_MODE}\n"
         f"Auto-trade enabled: {state['auto_trade']}\n"
         f"Paused: {state['paused']}\n"
+        f"Telegram verbose: {tg_verbose}\n"
         f"Stake: NGN {stake_ngn:,.2f} (rate {ngn_per_usd:,.2f} NGN/USD)\n"
         f"Broker amount sent: {broker_amount:,.2f} {broker_currency}\n"
         f"Minimum score: {state['confidence']}/100\n"
         f"Min agreement: {min_agreement}/3\n"
         f"Max volatility: {max_vol:.3f}% avg range\n"
         f"Focus pairs ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}): {focus_line}\n"
+        f"Focus shift window: {FOCUS_REFRESH_MIN_SECONDS//60}-{FOCUS_REFRESH_MAX_SECONDS//60} min (next shift in {shift_left}s)\n"
         f"Trades today: {state['trades_today']}/{max_trades}\n"
         f"Losses today: {state['losses_today']}/{max_losses}\n"
         f"Loss cooldown: {cooldown_mins} min (left: {cooldown_left}s)\n"
@@ -438,7 +446,7 @@ def parse_amount(value):
 def handle_command(text):
     parts = text.strip().split()
     if not parts:
-        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /cooldown /confidence /volatility /agreement /focus /autotrade /signal /knowledge /blacklist /clearblacklist /pause /resume"
+        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /cooldown /confidence /volatility /agreement /focus /notify /autotrade /signal /knowledge /blacklist /clearblacklist /pause /resume"
 
     command = parts[0].split("@", 1)[0].lower()
     args = parts[1:]
@@ -455,6 +463,7 @@ def handle_command(text):
             "/confidence <0-100>\n"
             "/volatility <percent>\n"
             "/agreement <2-3>\n"
+            "/notify <on|off>\n"
             "/autotrade <on|off>\n"
             "/pause\n/resume"
         )
@@ -479,7 +488,8 @@ def handle_command(text):
     if command == "/focus":
         if not focus_pairs:
             return "No focus pairs selected yet."
-        lines = [f"Focus pairs ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}):"]
+        shift_left = max(0, int(next_focus_shift_at - time.time()))
+        lines = [f"Focus pairs ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}) | next shift in {shift_left}s:"]
         for sym in focus_pairs:
             meta = focus_meta.get(sym, {})
             lines.append(
@@ -645,6 +655,21 @@ def handle_command(text):
             return f"Min agreement set to {value}/3."
         except ValueError:
             return "Usage: /agreement <2-3>"
+
+    if command == "/notify":
+        if not args:
+            with state_lock:
+                return f"Verbose notifications: {state['tg_verbose']}"
+        value = args[0].lower()
+        if value in {"on", "true", "1", "yes"}:
+            with state_lock:
+                state["tg_verbose"] = True
+            return "Verbose Telegram notifications enabled."
+        if value in {"off", "false", "0", "no"}:
+            with state_lock:
+                state["tg_verbose"] = False
+            return "Verbose Telegram notifications disabled (only important trade/status messages)."
+        return "Usage: /notify <on|off>"
 
     if command == "/autotrade":
         if not args:
@@ -1086,23 +1111,36 @@ def evaluate_pair(symbol):
 
 
 def refresh_focus_pairs(open_pairs, force=False):
-    global last_focus_refresh, focus_pairs
+    global last_focus_refresh, focus_pairs, next_focus_shift_at
 
     now = time.time()
-    if not force and focus_pairs and (now - last_focus_refresh) < FOCUS_REFRESH_SECONDS:
-        # Keep only valid pairs
+    if focus_pairs and now < next_focus_shift_at:
+        # Keep only valid pairs while within the 5-10 min focus window.
         focus_pairs[:] = [p for p in focus_pairs if p in open_pairs and not is_blacklisted(p)]
-        return
+        if focus_pairs:
+            return
+        # If everything became invalid, fall through to rebuild immediately.
 
-    # Keep existing focus pairs that are still valid.
-    focus_pairs[:] = [p for p in focus_pairs if p in open_pairs and not is_blacklisted(p)]
+    scheduled_shift = bool(focus_pairs) and not force and now >= next_focus_shift_at
+
+    # On scheduled shift, rotate to a fresh set. On forced refill/initial fill, keep current valid ones.
+    if scheduled_shift:
+        previous = list(focus_pairs)
+        focus_pairs[:] = []
+    else:
+        previous = []
+        focus_pairs[:] = [p for p in focus_pairs if p in open_pairs and not is_blacklisted(p)]
 
     candidates = [p for p in open_pairs if p not in focus_pairs]
+    # On scheduled shift, avoid immediately re-picking the same pairs when possible.
+    if scheduled_shift:
+        fresh = [p for p in candidates if p not in previous]
+        candidates = fresh if len(fresh) >= FOCUS_PAIRS_MAX else candidates
     random.shuffle(candidates)
     candidates = candidates[:DISCOVERY_BATCH_SIZE]
 
     ranked = []
-    # Re-evaluate current focus pairs first.
+    # Re-evaluate current focus pairs first (for refill/initial case).
     for symbol in list(focus_pairs):
         signal, reason, score = evaluate_pair(symbol)
         focus_meta[symbol] = {
@@ -1114,7 +1152,7 @@ def refresh_focus_pairs(open_pairs, force=False):
         }
         ranked.append((symbol, score, (signal or {}).get("agreement", 0), reason))
 
-    # Discover new candidates.
+    # Discover/evaluate new candidates.
     for symbol in candidates:
         signal, reason, score = evaluate_pair(symbol)
         focus_meta[symbol] = {
@@ -1143,13 +1181,19 @@ def refresh_focus_pairs(open_pairs, force=False):
     changed = new_focus != focus_pairs
     focus_pairs[:] = new_focus
     last_focus_refresh = now
+    next_focus_shift_at = now + random.randint(FOCUS_REFRESH_MIN_SECONDS, FOCUS_REFRESH_MAX_SECONDS)
 
-    if changed:
-        lines = [f"Focus pairs updated ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}):"]
+    if changed or scheduled_shift:
+        shift_mins = max(1, int((next_focus_shift_at - now) / 60))
+        lines = [f"Focus pairs {'shifted' if scheduled_shift else 'updated'} ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}), next shift ~{shift_mins} min:"]
         for sym in focus_pairs:
             meta = focus_meta.get(sym, {})
             lines.append(f"- {sym}: {meta.get('reason','no data')}"[:300])
-        telegram_send("\n".join(lines))
+        log.info("\n".join(lines))
+        with state_lock:
+            verbose = state["tg_verbose"]
+        if verbose:
+            telegram_send("\n".join(lines))
         save_knowledge()
 
 
@@ -1397,6 +1441,7 @@ def scanner_loop():
                 continue
 
             # Keep focus list updated and limited (max 6 by default).
+            # The same 6 pairs are scanned for a 5-10 minute window, then shifted.
             refresh_focus_pairs(open_pairs)
 
             best_signal = None
