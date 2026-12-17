@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import threading
 import time
@@ -49,10 +50,11 @@ AUTO_TRADE_REAL = env_bool("AUTO_TRADE_REAL", False)
 # Stake is configured in NGN. For PRACTICE (usually USD) we convert using NGN_PER_USD.
 DEFAULT_STAKE_NGN = env_float("STAKE_NGN", env_float("STAKE", 16000.0))
 DEFAULT_NGN_PER_USD = env_float("NGN_PER_USD", 1600.0)
-DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", 70)))
-MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", 5))
-MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", 2))
-LOSS_COOLDOWN_MINUTES = max(0, env_int("LOSS_COOLDOWN_MINUTES", 10))
+DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", 85)))
+DEFAULT_MIN_AGREEMENT = max(2, min(3, env_int("MIN_AGREEMENT", 3)))
+MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", 3))
+MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", 1))
+LOSS_COOLDOWN_MINUTES = max(0, env_int("LOSS_COOLDOWN_MINUTES", 30))
 SCAN_SECONDS = max(5, env_int("SCAN_SECONDS", 10))
 CONNECT_RETRY_SECONDS = max(10, env_int("CONNECT_RETRY_SECONDS", 30))
 PORT = env_int("PORT", 10000)
@@ -61,11 +63,16 @@ TIMEFRAMES = (60, 120, 300)
 CANDLE_COUNT = 80
 MARKET_REFRESH_SECONDS = 300
 LOSS_BLACKLIST_DAYS = max(1, env_int("LOSS_BLACKLIST_DAYS", 7))
+REPEAT_LOSS_BLACKLIST_DAYS = max(7, env_int("REPEAT_LOSS_BLACKLIST_DAYS", 30))
 NOT_FOUND_BLACKLIST_HOURS = max(1, env_int("NOT_FOUND_BLACKLIST_HOURS", 24))
 MAX_CONSECUTIVE_FAILURES = max(1, env_int("MAX_CONSECUTIVE_FAILURES", 3))
-MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", 0.25)  # avg candle range % of price
-MAX_LAST_CANDLE_SPIKE = env_float("MAX_LAST_CANDLE_SPIKE", 2.2)
-MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", 6))  # direction flips in recent candles
+MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", 0.12)  # avg candle range % of price
+MAX_LAST_CANDLE_SPIKE = env_float("MAX_LAST_CANDLE_SPIKE", 1.8)
+MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", 5))  # direction flips in recent candles
+FOCUS_PAIRS_MAX = max(1, env_int("FOCUS_PAIRS_MAX", 6))
+FOCUS_REFRESH_SECONDS = max(30, env_int("FOCUS_REFRESH_SECONDS", 180))
+DISCOVERY_BATCH_SIZE = max(FOCUS_PAIRS_MAX, env_int("DISCOVERY_BATCH_SIZE", 18))
+MAX_PAIR_MISSES = max(1, env_int("MAX_PAIR_MISSES", 2))
 KNOWLEDGE_FILE = os.getenv("KNOWLEDGE_FILE", "bot_knowledge.json")
 
 if BALANCE_MODE not in {"PRACTICE", "REAL"}:
@@ -104,6 +111,7 @@ state = {
     "stake_ngn": DEFAULT_STAKE_NGN,
     "ngn_per_usd": DEFAULT_NGN_PER_USD,
     "confidence": DEFAULT_CONFIDENCE,
+    "min_agreement": DEFAULT_MIN_AGREEMENT,
     "auto_trade": AUTO_TRADE,
     "max_trades_day": MAX_TRADES_DAY,
     "max_losses_day": MAX_LOSSES_DAY,
@@ -127,6 +135,10 @@ next_connection_attempt = 0.0
 seen_entries = set()
 pair_blacklist = {}  # symbol -> {"until": ts, "reason": str}
 failure_memory = []  # list of {"time": ..., "reason": ..., "symbol": ...}
+symbol_stats = {}  # symbol -> {"wins":0,"losses":0,"rejects":0,"last_reason":"","misses":0}
+focus_pairs = []  # current watched pairs
+focus_meta = {}  # symbol -> {"score":0,"agreement":0,"reason":"","updated":ts}
+last_focus_refresh = 0.0
 
 
 def set_stage(stage):
@@ -143,6 +155,12 @@ def reset_daily_stats():
             state["trades_today"] = 0
             state["losses_today"] = 0
             state["pnl_today"] = 0.0
+            state["cooldown_until"] = 0.0
+            # Keep paused only if manually paused; clear daily auto-pause reason.
+            if str(state.get("last_error", "")).lower().startswith("daily loss limit"):
+                state["paused"] = False
+                state["last_error"] = ""
+            save_knowledge()
 
 
 def broker_stake_amount():
@@ -179,7 +197,7 @@ def run_with_timeout(func, seconds, *args, **kwargs):
 
 
 def load_knowledge():
-    global pair_blacklist, failure_memory
+    global pair_blacklist, failure_memory, symbol_stats
     try:
         if not os.path.exists(KNOWLEDGE_FILE):
             return
@@ -187,15 +205,31 @@ def load_knowledge():
             data = json.load(f)
         pair_blacklist = data.get("pair_blacklist", {}) or {}
         failure_memory = data.get("failure_memory", []) or []
-        # drop expired entries
+        symbol_stats = data.get("symbol_stats", {}) or {}
+
         now_ts = time.time()
         pair_blacklist = {
             k: v for k, v in pair_blacklist.items()
             if isinstance(v, dict) and float(v.get("until", 0)) > now_ts
         }
+
+        # Restore same-day daily state so max-loss pause/fail knowledge survives restart.
+        daily = data.get("daily_state", {}) or {}
+        today = datetime.now(timezone.utc).date().isoformat()
+        if daily.get("day") == today:
+            with state_lock:
+                state["day"] = today
+                state["trades_today"] = int(daily.get("trades_today", 0) or 0)
+                state["losses_today"] = int(daily.get("losses_today", 0) or 0)
+                state["pnl_today"] = float(daily.get("pnl_today", 0.0) or 0.0)
+                state["paused"] = bool(daily.get("paused", False))
+                state["last_error"] = str(daily.get("last_error", ""))[:300]
+                state["cooldown_until"] = float(daily.get("cooldown_until", 0.0) or 0.0)
+
         log.info(
-            "Loaded knowledge: %d blacklisted pairs, %d failure notes",
+            "Loaded knowledge: %d blacklisted pairs, %d symbol stats, %d failure notes",
             len(pair_blacklist),
+            len(symbol_stats),
             len(failure_memory),
         )
     except Exception:
@@ -204,10 +238,23 @@ def load_knowledge():
 
 def save_knowledge():
     try:
+        with state_lock:
+            daily_state = {
+                "day": state["day"],
+                "trades_today": state["trades_today"],
+                "losses_today": state["losses_today"],
+                "pnl_today": state["pnl_today"],
+                "paused": state["paused"],
+                "last_error": state["last_error"],
+                "cooldown_until": state["cooldown_until"],
+            }
         data = {
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "pair_blacklist": pair_blacklist,
-            "failure_memory": failure_memory[-50:],
+            "failure_memory": failure_memory[-80:],
+            "symbol_stats": symbol_stats,
+            "daily_state": daily_state,
+            "focus_pairs": focus_pairs,
         }
         with open(KNOWLEDGE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -222,6 +269,8 @@ def blacklist_pair(symbol, minutes, reason):
         "reason": reason,
         "until_iso": datetime.fromtimestamp(until, tz=timezone.utc).isoformat(),
     }
+    if symbol in focus_pairs:
+        focus_pairs.remove(symbol)
     save_knowledge()
 
 
@@ -234,6 +283,15 @@ def is_blacklisted(symbol):
         save_knowledge()
         return False
     return True
+
+
+def record_symbol_result(symbol, result, reason=""):
+    stats = symbol_stats.setdefault(symbol, {"wins": 0, "losses": 0, "rejects": 0, "last_reason": "", "misses": 0})
+    if result in stats:
+        stats[result] = int(stats.get(result, 0)) + 1
+    if reason:
+        stats["last_reason"] = reason[:200]
+    symbol_stats[symbol] = stats
 
 
 def record_failure(reason, symbol=""):
@@ -344,8 +402,10 @@ def status_text():
         cooldown_mins = state["loss_cooldown_minutes"]
         consecutive_failures = state["consecutive_failures"]
         max_vol = state["max_volatility_pct"]
+        min_agreement = state["min_agreement"]
     broker_amount, broker_currency = broker_stake_amount()
     cooldown_left = max(0, int(cooldown_until - time.time()))
+    focus_line = ", ".join(focus_pairs[:FOCUS_PAIRS_MAX]) if focus_pairs else "None"
     return (
         f"Connected: {state['connected']}\n"
         f"Connection stage: {state['connection_stage']}\n"
@@ -355,7 +415,9 @@ def status_text():
         f"Stake: NGN {stake_ngn:,.2f} (rate {ngn_per_usd:,.2f} NGN/USD)\n"
         f"Broker amount sent: {broker_amount:,.2f} {broker_currency}\n"
         f"Minimum score: {state['confidence']}/100\n"
+        f"Min agreement: {min_agreement}/3\n"
         f"Max volatility: {max_vol:.3f}% avg range\n"
+        f"Focus pairs ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}): {focus_line}\n"
         f"Trades today: {state['trades_today']}/{max_trades}\n"
         f"Losses today: {state['losses_today']}/{max_losses}\n"
         f"Loss cooldown: {cooldown_mins} min (left: {cooldown_left}s)\n"
@@ -376,7 +438,7 @@ def parse_amount(value):
 def handle_command(text):
     parts = text.strip().split()
     if not parts:
-        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /cooldown /confidence /volatility /autotrade /signal /knowledge /blacklist /clearblacklist /pause /resume"
+        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /cooldown /confidence /volatility /agreement /focus /autotrade /signal /knowledge /blacklist /clearblacklist /pause /resume"
 
     command = parts[0].split("@", 1)[0].lower()
     args = parts[1:]
@@ -384,7 +446,7 @@ def handle_command(text):
     if command in {"/start", "/help"}:
         return (
             "Commands:\n"
-            "/status\n/stats\n/signal\n/knowledge\n/blacklist\n/clearblacklist\n"
+            "/status\n/stats\n/signal\n/focus\n/knowledge\n/blacklist\n/clearblacklist\n"
             "/stake <ngn_amount>\n"
             "/rate <ngn_per_usd>\n"
             "/maxtrades <n>\n"
@@ -392,6 +454,7 @@ def handle_command(text):
             "/cooldown <minutes>\n"
             "/confidence <0-100>\n"
             "/volatility <percent>\n"
+            "/agreement <2-3>\n"
             "/autotrade <on|off>\n"
             "/pause\n/resume"
         )
@@ -413,14 +476,29 @@ def handle_command(text):
         with state_lock:
             return state["last_signal"]
 
-    if command == "/knowledge":
-        if not failure_memory:
-            return "No failure knowledge saved yet."
-        last = failure_memory[-5:]
-        lines = ["Recent failure knowledge:"]
-        for item in last:
-            lines.append(f"- {item.get('time','')}: {item.get('symbol','')} {item.get('reason','')}"[:350])
+    if command == "/focus":
+        if not focus_pairs:
+            return "No focus pairs selected yet."
+        lines = [f"Focus pairs ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}):"]
+        for sym in focus_pairs:
+            meta = focus_meta.get(sym, {})
+            lines.append(
+                f"- {sym}: score={meta.get('score','?')} agree={meta.get('agreement','?')} {meta.get('reason','')}"[:300]
+            )
         return "\n".join(lines)
+
+    if command == "/knowledge":
+        if not failure_memory and not symbol_stats:
+            return "No failure knowledge saved yet."
+        lines = ["Recent failure knowledge:"]
+        for item in failure_memory[-5:]:
+            lines.append(f"- {item.get('time','')}: {item.get('symbol','')} {item.get('reason','')}"[:350])
+        bad = sorted(symbol_stats.items(), key=lambda kv: (kv[1].get("losses", 0), kv[1].get("rejects", 0)), reverse=True)[:5]
+        if bad:
+            lines.append("Top risky pairs:")
+            for sym, st in bad:
+                lines.append(f"- {sym}: losses={st.get('losses',0)} wins={st.get('wins',0)} rejects={st.get('rejects',0)}")
+        return "\n".join(lines)[:3900]
 
     if command == "/blacklist":
         now_ts = time.time()
@@ -489,6 +567,7 @@ def handle_command(text):
                 return "Max trades must be between 1 and 500."
             with state_lock:
                 state["max_trades_day"] = value
+            save_knowledge()
             return f"Max trades/day set to {value}."
         except ValueError:
             return "Usage: /maxtrades <number>"
@@ -503,6 +582,7 @@ def handle_command(text):
                 return "Max losses must be between 1 and 500."
             with state_lock:
                 state["max_losses_day"] = value
+            save_knowledge()
             return f"Max losses/day set to {value}."
         except ValueError:
             return "Usage: /maxlosses <number>"
@@ -552,6 +632,20 @@ def handle_command(text):
         except ValueError:
             return "Usage: /volatility <percent>"
 
+    if command == "/agreement":
+        if not args:
+            with state_lock:
+                return f"Min agreement: {state['min_agreement']}/3"
+        try:
+            value = int(parse_amount(args[0]))
+            if value not in (2, 3):
+                return "Agreement must be 2 or 3. Use 3 for stricter/smarter entries."
+            with state_lock:
+                state["min_agreement"] = value
+            return f"Min agreement set to {value}/3."
+        except ValueError:
+            return "Usage: /agreement <2-3>"
+
     if command == "/autotrade":
         if not args:
             with state_lock:
@@ -570,11 +664,13 @@ def handle_command(text):
     if command == "/pause":
         with state_lock:
             state["paused"] = True
+        save_knowledge()
         return "Paused; no new trades will be placed."
 
     if command == "/resume":
         with state_lock:
             state["paused"] = False
+        save_knowledge()
         return "Resumed."
 
     return "Unknown command. Send /help."
@@ -628,6 +724,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                     f"connected={state['connected']}\n"
                     f"connection_stage={state['connection_stage']}\n"
                     f"supported_symbols={len(supported_symbols)}\n"
+                    f"focus_pairs={','.join(focus_pairs)}\n"
                     f"trades_today={state['trades_today']}\n"
                     f"losses_today={state['losses_today']}\n"
                     f"pnl_today={state['pnl_today']:.2f}\n"
@@ -652,12 +749,6 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *_args):
         return
-
-
-def start_health_server():
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    log.info("Health server listening on 0.0.0.0:%s", PORT)
 
 
 # ---------- IQ Option connection ----------
@@ -845,9 +936,9 @@ def score_candles(candles, interval, higher_direction=None):
     except (KeyError, TypeError, ValueError):
         return None
 
-    unstable, _reason = is_unstable_market(opens, closes, highs, lows)
+    unstable, reason = is_unstable_market(opens, closes, highs, lows)
     if unstable:
-        return None
+        return {"unstable": True, "reason": reason}
 
     fast = ema(closes[-40:], 8)
     slow = ema(closes[-60:], 21)
@@ -951,19 +1042,19 @@ def make_signal(symbol):
     five_min = score_candles(candle_sets[300], 300)
     one_min = score_candles(candle_sets[60], 60)
     two_min = score_candles(candle_sets[120], 120)
-    if not five_min:
+    if not five_min or five_min.get("unstable"):
         return None
 
     # Require 5m trend alignment and multi-timeframe agreement for higher quality.
     candidates = []
     for result in (one_min, two_min, five_min):
-        if not result:
+        if not result or result.get("unstable"):
             continue
         if result["direction"] != five_min["direction"]:
             continue
         agrees = sum(
             1 for r in (one_min, two_min, five_min)
-            if r and r["direction"] == result["direction"]
+            if r and not r.get("unstable") and r["direction"] == result["direction"]
         )
         adjusted = dict(result)
         adjusted["agreement"] = agrees
@@ -975,9 +1066,98 @@ def make_signal(symbol):
 
     candidates.sort(key=lambda x: (x["agreement"], x["score"]), reverse=True)
     best = candidates[0]
-    if best["agreement"] < 2:
+    with state_lock:
+        min_agreement = int(state["min_agreement"])
+    if best["agreement"] < min_agreement:
         return None
     return best
+
+
+def evaluate_pair(symbol):
+    """Return (signal_or_none, reason, score). Used for focus selection and scanning."""
+    try:
+        signal = make_signal(symbol)
+        if signal:
+            reason = f"{signal['direction'].upper()} score={signal['score']} agree={signal.get('agreement',0)}/3"
+            return signal, reason, int(signal.get("score", 0))
+        return None, "no clean setup", 0
+    except Exception as exc:
+        return None, f"scan error: {str(exc)[:80]}", -1
+
+
+def refresh_focus_pairs(open_pairs, force=False):
+    global last_focus_refresh, focus_pairs
+
+    now = time.time()
+    if not force and focus_pairs and (now - last_focus_refresh) < FOCUS_REFRESH_SECONDS:
+        # Keep only valid pairs
+        focus_pairs[:] = [p for p in focus_pairs if p in open_pairs and not is_blacklisted(p)]
+        return
+
+    # Keep existing focus pairs that are still valid.
+    focus_pairs[:] = [p for p in focus_pairs if p in open_pairs and not is_blacklisted(p)]
+
+    candidates = [p for p in open_pairs if p not in focus_pairs]
+    random.shuffle(candidates)
+    candidates = candidates[:DISCOVERY_BATCH_SIZE]
+
+    ranked = []
+    # Re-evaluate current focus pairs first.
+    for symbol in list(focus_pairs):
+        signal, reason, score = evaluate_pair(symbol)
+        focus_meta[symbol] = {
+            "score": score,
+            "agreement": (signal or {}).get("agreement", 0),
+            "reason": reason,
+            "updated": now,
+            "signal": signal,
+        }
+        ranked.append((symbol, score, (signal or {}).get("agreement", 0), reason))
+
+    # Discover new candidates.
+    for symbol in candidates:
+        signal, reason, score = evaluate_pair(symbol)
+        focus_meta[symbol] = {
+            "score": score,
+            "agreement": (signal or {}).get("agreement", 0),
+            "reason": reason,
+            "updated": now,
+            "signal": signal,
+        }
+        ranked.append((symbol, score, (signal or {}).get("agreement", 0), reason))
+
+    # Deduplicate, prefer higher agreement/score, deprioritize repeated losers.
+    seen = set()
+    unique = []
+    for sym, score, agree, reason in ranked:
+        if sym in seen:
+            continue
+        seen.add(sym)
+        stats = symbol_stats.get(sym, {})
+        penalty = int(stats.get("losses", 0)) * 8 + int(stats.get("rejects", 0)) * 3
+        unique.append((sym, score - penalty, agree, score, reason))
+
+    unique.sort(key=lambda x: (x[2], x[1], x[3]), reverse=True)
+    new_focus = [sym for sym, *_ in unique[:FOCUS_PAIRS_MAX]]
+
+    changed = new_focus != focus_pairs
+    focus_pairs[:] = new_focus
+    last_focus_refresh = now
+
+    if changed:
+        lines = [f"Focus pairs updated ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}):"]
+        for sym in focus_pairs:
+            meta = focus_meta.get(sym, {})
+            lines.append(f"- {sym}: {meta.get('reason','no data')}"[:300])
+        telegram_send("\n".join(lines))
+        save_knowledge()
+
+
+def rotate_bad_focus(symbol, reason):
+    if symbol in focus_pairs:
+        focus_pairs.remove(symbol)
+    focus_meta[symbol] = {"score": 0, "agreement": 0, "reason": reason, "updated": time.time(), "signal": None}
+    log.info("Rotated focus pair %s: %s", symbol, reason)
 
 
 def place_trade(symbol, signal):
@@ -990,7 +1170,14 @@ def place_trade(symbol, signal):
             return
         if state["losses_today"] >= state["max_losses_day"]:
             state["paused"] = True
-            telegram_send("Daily loss limit reached; trading paused.")
+            state["last_error"] = "Daily loss limit reached"
+            failure_memory.append({
+                "time": datetime.now(timezone.utc).isoformat(),
+                "symbol": symbol,
+                "reason": f"Daily max losses reached ({state['losses_today']}/{state['max_losses_day']})",
+            })
+            save_knowledge()
+            telegram_send("Daily loss limit reached; trading paused. Knowledge saved.")
             return
         now_ts = time.time()
         if now_ts < state["cooldown_until"]:
@@ -1070,6 +1257,7 @@ def place_trade(symbol, signal):
         if not accepted or trade_id is None:
             err_text = str(result[1]).lower() if result[1] is not None else str(result).lower()
             if "not found" in err_text or "not available" in err_text:
+                record_symbol_result(symbol, "rejects", str(result[1]))
                 blacklist_pair(symbol, NOT_FOUND_BLACKLIST_HOURS * 60, f"Rejected: {result[1]}")
                 telegram_send(
                     f"Order rejected for {symbol}; blacklisted {NOT_FOUND_BLACKLIST_HOURS}h. "
@@ -1078,6 +1266,7 @@ def place_trade(symbol, signal):
                 clear_consecutive_failures()
                 return
 
+            record_symbol_result(symbol, "rejects", str(result[1]))
             failures = record_failure(f"Order rejected: {result!r}", symbol)
             telegram_send(
                 f"Order rejected for {symbol} (not paused). "
@@ -1093,7 +1282,9 @@ def place_trade(symbol, signal):
         clear_consecutive_failures()
         with state_lock:
             state["trades_today"] += 1
-        telegram_send(f"Order accepted for {symbol}; trade ID: {trade_id}")
+            trades_today = state["trades_today"]
+        save_knowledge()
+        telegram_send(f"Order accepted for {symbol}; trade ID: {trade_id} (trade {trades_today} today)")
 
         pnl = float(run_with_timeout(api.check_win_v3, 600, trade_id))
         with state_lock:
@@ -1104,12 +1295,22 @@ def place_trade(symbol, signal):
                 state["cooldown_until"] = time.time() + (cooldown_minutes * 60)
                 losses = state["losses_today"]
                 max_losses = state["max_losses_day"]
-                blacklist_pair(symbol, LOSS_BLACKLIST_DAYS * 24 * 60, f"Loss P/L {pnl:.2f}")
-                loss_note = f" (pair blacklisted {LOSS_BLACKLIST_DAYS} days)"
+                record_symbol_result(symbol, "losses", f"Loss P/L {pnl:.2f}")
+                prior_losses = int(symbol_stats.get(symbol, {}).get("losses", 1))
+                days = REPEAT_LOSS_BLACKLIST_DAYS if prior_losses >= 2 else LOSS_BLACKLIST_DAYS
+                blacklist_pair(symbol, days * 24 * 60, f"Loss P/L {pnl:.2f}")
+                failure_memory.append({
+                    "time": datetime.now(timezone.utc).isoformat(),
+                    "symbol": symbol,
+                    "reason": f"Settled loss P/L {pnl:.2f}; blacklisted {days} days",
+                })
+                loss_note = f" (pair blacklisted {days} days)"
             else:
                 losses = state["losses_today"]
                 max_losses = state["max_losses_day"]
+                record_symbol_result(symbol, "wins", f"Win P/L {pnl:.2f}")
                 loss_note = ""
+            save_knowledge()
 
         telegram_send(
             f"Trade settled: {symbol}; reported P/L={pnl:.2f}. "
@@ -1119,13 +1320,21 @@ def place_trade(symbol, signal):
         if losses >= max_losses:
             with state_lock:
                 state["paused"] = True
-            telegram_send("Daily loss limit reached; trading paused.")
+                state["last_error"] = f"Daily loss limit reached ({losses}/{max_losses})"
+            failure_memory.append({
+                "time": datetime.now(timezone.utc).isoformat(),
+                "symbol": symbol,
+                "reason": f"Max losses reached ({losses}/{max_losses}); bot paused and knowledge saved",
+            })
+            save_knowledge()
+            telegram_send("Daily loss limit reached; trading paused. Knowledge saved for next run.")
 
     except Exception as exc:
         log.exception("Trade or settlement error")
         failures = record_failure(f"Trade/settlement error: {exc}", symbol)
         with state_lock:
             state["paused"] = True
+        save_knowledge()
         telegram_send(
             f"Trade/settlement error (paused). {str(exc)[:250]} "
             f"Failures in a row: {failures}/{MAX_CONSECUTIVE_FAILURES}. "
@@ -1140,10 +1349,11 @@ def place_trade(symbol, signal):
     finally:
         with state_lock:
             state["active_trade"] = False
+        save_knowledge()
 
 
 def scanner_loop():
-    pairs = []
+    open_pairs = []
     last_market_refresh = 0.0
 
     while True:
@@ -1160,7 +1370,7 @@ def scanner_loop():
                 with state_lock:
                     state["connected"] = False
                 start_connection_attempt()
-                pairs = []
+                open_pairs = []
                 time.sleep(SCAN_SECONDS)
                 continue
 
@@ -1175,16 +1385,19 @@ def scanner_loop():
                     refreshed = []
 
                 if refreshed:
-                    pairs = refreshed
+                    open_pairs = refreshed
                     last_market_refresh = time.time()
-                    log.info("Open supported Binary/Turbo pairs: %d", len(pairs))
+                    log.info("Open supported Binary/Turbo pairs: %d", len(open_pairs))
                 else:
-                    pairs = []
+                    open_pairs = []
                     last_market_refresh = time.time() - MARKET_REFRESH_SECONDS + 30
 
-            if not pairs:
+            if not open_pairs:
                 time.sleep(SCAN_SECONDS)
                 continue
+
+            # Keep focus list updated and limited (max 6 by default).
+            refresh_focus_pairs(open_pairs)
 
             best_signal = None
             best_symbol = None
@@ -1194,16 +1407,38 @@ def scanner_loop():
                 cooldown_active = time.time() < state["cooldown_until"]
 
             if not paused and not cooldown_active:
-                for symbol in pairs:
+                # Scan only focus pairs for speed/quality.
+                for symbol in list(focus_pairs):
                     with state_lock:
                         if state["paused"] or time.time() < state["cooldown_until"]:
                             break
-                    if is_blacklisted(symbol):
+                    if symbol not in open_pairs or is_blacklisted(symbol):
+                        rotate_bad_focus(symbol, "no longer tradable/blacklisted")
                         continue
                     try:
-                        signal = make_signal(symbol)
-                        if not signal or signal["score"] < threshold:
+                        signal, reason, score = evaluate_pair(symbol)
+                        focus_meta[symbol] = {
+                            "score": score,
+                            "agreement": (signal or {}).get("agreement", 0),
+                            "reason": reason,
+                            "updated": time.time(),
+                            "signal": signal,
+                        }
+
+                        stats = symbol_stats.setdefault(symbol, {"wins": 0, "losses": 0, "rejects": 0, "last_reason": "", "misses": 0})
+                        if not signal:
+                            stats["misses"] = int(stats.get("misses", 0)) + 1
+                            stats["last_reason"] = reason
+                            symbol_stats[symbol] = stats
+                            if stats["misses"] >= MAX_PAIR_MISSES:
+                                rotate_bad_focus(symbol, f"no setup ({stats['misses']} misses): {reason}")
+                                stats["misses"] = 0
                             continue
+
+                        # Good setup found; reset misses.
+                        stats["misses"] = 0
+                        stats["last_reason"] = reason
+                        symbol_stats[symbol] = stats
 
                         message = (
                             f"{symbol} {signal['direction'].upper()} "
@@ -1213,6 +1448,9 @@ def scanner_loop():
                         )
                         with state_lock:
                             state["last_signal"] = message
+
+                        if signal["score"] < threshold:
+                            continue
 
                         if (
                             best_signal is None
@@ -1231,6 +1469,12 @@ def scanner_loop():
                         break
                     except Exception:
                         log.exception("Scan failed for %s", symbol)
+                        record_symbol_result(symbol, "rejects", "scan failed")
+                        rotate_bad_focus(symbol, "scan failed")
+
+                # If focus got too small, refill on next loop.
+                if len(focus_pairs) < FOCUS_PAIRS_MAX:
+                    refresh_focus_pairs(open_pairs, force=True)
 
                 if best_signal and best_symbol:
                     place_trade(best_symbol, best_signal)
