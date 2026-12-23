@@ -28,6 +28,64 @@ except Exception:
     except Exception:
         PocketOption = None
 
+try:
+    from BinaryOptionsToolsV2.pocketoption.tools.login import login as pocket_option_login
+except Exception:
+    pocket_option_login = None
+
+
+def normalize_pocket_ssid(raw):
+    """Convert browser auth / po_session cookie to BinaryOptionsToolsV2 SSID format.
+
+    BinaryOptionsToolsV2 requires: 42["auth",{"session":"...","isDemo":1,"uid":123,...}]
+    Newer web browsers emit "sessionToken" instead, which the library rejects.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"^42\[['\"]?auth['\"]?\s*,", '42["auth",', text)
+
+    payload = None
+    if text.startswith('42["auth",'):
+        try:
+            arr = json.loads(text[2:])
+            if isinstance(arr, list) and len(arr) >= 2 and isinstance(arr[1], dict):
+                payload = dict(arr[1])
+        except Exception:
+            payload = None
+    if payload is None:
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                payload = dict(obj)
+        except Exception:
+            payload = None
+    if payload is None:
+        # A bare po_session cookie value (hex token)
+        if re.fullmatch(r"[A-Za-z0-9_\-]{10,}", text):
+            payload = {"session": text, "isDemo": 1, "uid": 0, "platform": 2}
+        else:
+            return text
+
+    if not payload.get("session"):
+        session = payload.get("sessionToken") or payload.get("token") or ""
+        if session:
+            payload["session"] = session
+        payload.pop("sessionToken", None)
+        payload.pop("token", None)
+
+    try:
+        payload["uid"] = int(payload.get("uid") or 0)
+    except (TypeError, ValueError):
+        payload["uid"] = 0
+
+    if POCKET_DEMO_ONLY:
+        payload["isDemo"] = 1
+    payload.setdefault("platform", 2)
+    payload.setdefault("isFastHistory", True)
+    payload.setdefault("isOptimized", True)
+    return '42["auth",' + json.dumps(payload, separators=(",", ":")) + "]"
+
 
 # ---------- Configuration ----------
 
@@ -62,6 +120,10 @@ IQ_BALANCE_MODE = os.getenv("IQ_BALANCE", "PRACTICE").strip().upper()
 
 # Pocket Option (demo focus). If no SSID is provided, use free guest "try demo" session.
 POCKET_SSID = os.getenv("POCKET_SSID", "").strip()
+POCKET_PO_SESSION = os.getenv("POCKET_PO_SESSION", "").strip()
+POCKET_EMAIL = os.getenv("POCKET_EMAIL", "").strip()
+POCKET_PASSWORD = os.getenv("POCKET_PASSWORD", "")
+POCKET_LOGIN_BACKEND = os.getenv("POCKET_LOGIN_BACKEND", "auto").strip().lower()
 POCKET_TRY_DEMO = env_bool("POCKET_TRY_DEMO", True)
 POCKET_GUEST_TOKEN = os.getenv("POCKET_GUEST_TOKEN", "").strip()
 
@@ -149,8 +211,8 @@ if BROKER == "IQ_OPTION":
 else:
     if PocketOption is None:
         raise RuntimeError("BinaryOptionsToolsV2 is not installed. Add it to requirements.txt")
-    if not POCKET_SSID and not POCKET_TRY_DEMO:
-        raise RuntimeError("Set POCKET_SSID or enable POCKET_TRY_DEMO=true in Render environment settings")
+    if not (POCKET_SSID or POCKET_PO_SESSION or (POCKET_EMAIL and POCKET_PASSWORD)) and not POCKET_TRY_DEMO:
+        raise RuntimeError("Set POCKET_SSID (or POCKET_EMAIL + POCKET_PASSWORD), or enable POCKET_TRY_DEMO=true in Render environment settings")
 if not TG_TOKEN or not TG_CHAT_ID:
     raise RuntimeError(
         "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Render environment settings"
@@ -1022,8 +1084,11 @@ def connection_worker():
             if PocketOption is None:
                 raise RuntimeError("BinaryOptionsToolsV2 is not installed (pip install BinaryOptionsToolsV2)")
 
-            # Choose SSID login, guest try-demo, or reuse a stored guest token.
-            use_guest_demo = not POCKET_SSID and POCKET_TRY_DEMO
+            # Choose account session (SSID / po_session / email+password) or guest try-demo.
+            has_account = bool(
+                POCKET_SSID or POCKET_PO_SESSION or (POCKET_EMAIL and POCKET_PASSWORD)
+            )
+            use_guest_demo = not has_account and POCKET_TRY_DEMO
             set_stage("Creating Pocket Option client")
             if use_guest_demo:
                 log.info("Starting Pocket Option free guest demo session (no SSID required)")
@@ -1033,7 +1098,26 @@ def connection_worker():
                     log.warning("Guest token failed (%s); starting a fresh guest demo session", guest_exc)
                     candidate = PocketOption.try_demo()
             else:
-                candidate = PocketOption(ssid=POCKET_SSID)
+                ssid_raw = POCKET_SSID or POCKET_PO_SESSION
+                if not ssid_raw and POCKET_EMAIL and POCKET_PASSWORD:
+                    if pocket_option_login is None:
+                        raise RuntimeError("POCKET_EMAIL login needs the BinaryOptionsToolsV2 login helper")
+                    log.info("Logging into Pocket Option demo using POCKET_EMAIL")
+                    backend = (
+                        POCKET_LOGIN_BACKEND
+                        if POCKET_LOGIN_BACKEND in {"auto", "playwright", "capsolver", "2captcha", "nocaptchaai"}
+                        else "auto"
+                    )
+                    ssid_raw = pocket_option_login(
+                        POCKET_EMAIL,
+                        POCKET_PASSWORD,
+                        demo=True,
+                        backend=backend,
+                        api_key=os.getenv("POCKET_CAPTCHA_API_KEY") or None,
+                    )
+                ssid = normalize_pocket_ssid(ssid_raw)
+                log.info("Using Pocket Option account session (demo-locked=%s)", POCKET_DEMO_ONLY)
+                candidate = PocketOption(ssid=ssid)
 
             set_stage("Waiting for Pocket Option assets/payouts")
             try:
