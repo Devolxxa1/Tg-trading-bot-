@@ -120,6 +120,7 @@ IQ_BALANCE_MODE = os.getenv("IQ_BALANCE", "PRACTICE").strip().upper()
 
 # Pocket Option (demo focus). If no SSID is provided, use free guest "try demo" session.
 POCKET_SSID = os.getenv("POCKET_SSID", "").strip()
+POCKET_SSID_CANDIDATES = os.getenv("POCKET_SSID_CANDIDATES", "").strip()
 POCKET_PO_SESSION = os.getenv("POCKET_PO_SESSION", "").strip()
 POCKET_EMAIL = os.getenv("POCKET_EMAIL", "").strip()
 POCKET_PASSWORD = os.getenv("POCKET_PASSWORD", "")
@@ -141,19 +142,27 @@ DEMO_FRIENDLY = (
 # Auto-trade ON by default only in Pocket Option DEMO; explicit AUTO_TRADE=false still wins.
 AUTO_TRADE = env_bool("AUTO_TRADE", DEMO_FRIENDLY)
 
+STRICT_ACTIVE = env_bool("STRICT_ACTIVE", DEMO_FRIENDLY)
+ACTIVE_MODE = DEMO_FRIENDLY and STRICT_ACTIVE  # strict quality + frequent demo entries
+
 def _env_default(name, strict_value, demo_value):
     if os.getenv(name) is not None:
         return None  # caller uses env_int/env_float normally
     return demo_value if DEMO_FRIENDLY else strict_value
 
+def active_default(strict_value, demo_value, active_value):
+    if ACTIVE_MODE:
+        return active_value
+    return demo_value if DEMO_FRIENDLY else strict_value
+
 DEFAULT_STAKE_NGN = env_float("STAKE_NGN", env_float("STAKE", 16000.0))
 DEFAULT_NGN_PER_USD = env_float("NGN_PER_USD", 1600.0)
-DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", _env_default("MIN_CONFIDENCE", 92, 86))))
-DEFAULT_MIN_AGREEMENT = max(2, min(3, env_int("MIN_AGREEMENT", _env_default("MIN_AGREEMENT", 3, 2))))
-MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", _env_default("MAX_TRADES_DAY", 2, 12)))
-MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", _env_default("MAX_LOSSES_DAY", 1, 4)))
-LOSS_COOLDOWN_MINUTES = max(0, env_int("LOSS_COOLDOWN_MINUTES", _env_default("LOSS_COOLDOWN_MINUTES", 60, 5)))
-SCAN_SECONDS = max(5, env_int("SCAN_SECONDS", 10))
+DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", active_default(92, 86, 76))))
+DEFAULT_MIN_AGREEMENT = max(2, min(3, env_int("MIN_AGREEMENT", active_default(3, 2, 2))))
+MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", active_default(2, 12, 25)))
+MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", active_default(1, 4, 6)))
+LOSS_COOLDOWN_MINUTES = max(0, env_int("LOSS_COOLDOWN_MINUTES", active_default(60, 5, 3)))
+SCAN_SECONDS = max(3, env_int("SCAN_SECONDS", 5 if ACTIVE_MODE else 10))
 CONNECT_RETRY_SECONDS = max(10, env_int("CONNECT_RETRY_SECONDS", 30))
 PORT = env_int("PORT", 10000)
 
@@ -168,27 +177,31 @@ MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", _env_default("MAX_VOLATILIT
 MAX_LAST_CANDLE_SPIKE = env_float("MAX_LAST_CANDLE_SPIKE", 1.5)
 MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", 4))  # direction flips in recent candles
 FOCUS_PAIRS_MAX = max(1, env_int("FOCUS_PAIRS_MAX", 1))
-FOCUS_REFRESH_MIN_SECONDS = max(60, env_int("FOCUS_REFRESH_MIN_SECONDS", 300))   # 5 min
-FOCUS_REFRESH_MAX_SECONDS = max(FOCUS_REFRESH_MIN_SECONDS, env_int("FOCUS_REFRESH_MAX_SECONDS", 600))  # 10 min
-DISCOVERY_BATCH_SIZE = max(FOCUS_PAIRS_MAX, env_int("DISCOVERY_BATCH_SIZE", 12))
-MAX_PAIR_MISSES = max(1, env_int("MAX_PAIR_MISSES", 2))
+FOCUS_REFRESH_MIN_SECONDS = max(30, env_int("FOCUS_REFRESH_MIN_SECONDS", 60 if ACTIVE_MODE else 300))
+FOCUS_REFRESH_MAX_SECONDS = max(FOCUS_REFRESH_MIN_SECONDS, env_int("FOCUS_REFRESH_MAX_SECONDS", 180 if ACTIVE_MODE else 600))
+DISCOVERY_BATCH_SIZE = max(FOCUS_PAIRS_MAX, env_int("DISCOVERY_BATCH_SIZE", 24 if ACTIVE_MODE else 12))
+MAX_PAIR_MISSES = max(1, env_int("MAX_PAIR_MISSES", 2 if ACTIVE_MODE else 2))
 DEFAULT_TG_VERBOSE = env_bool("TG_VERBOSE", False)
 KNOWLEDGE_FILE = os.getenv("KNOWLEDGE_FILE", "bot_knowledge.json")
 
 # Stricter/smarter risk controls (demo-friendly defaults only for Pocket Option DEMO unless overridden)
 MAX_DAILY_DRAWDOWN = env_float("MAX_DAILY_DRAWDOWN", DEFAULT_STAKE_NGN)  # account currency units
 MAX_CONSECUTIVE_LOSSES = max(1, env_int("MAX_CONSECUTIVE_LOSSES", _env_default("MAX_CONSECUTIVE_LOSSES", 1, 3)))
-SIGNAL_CONFIRMATIONS_REQUIRED = max(1, env_int("SIGNAL_CONFIRMATIONS", _env_default("SIGNAL_CONFIRMATIONS", 2, 2)))
-MIN_EMA_GAP_PCT = max(0.0, env_float("MIN_EMA_GAP_PCT", _env_default("MIN_EMA_GAP_PCT", 0.012, 0.010)))  # minimum EMA8/EMA21 separation
+SIGNAL_CONFIRMATIONS_REQUIRED = max(1, env_int("SIGNAL_CONFIRMATIONS", active_default(2, 2, 1)))
+MIN_EMA_GAP_PCT = max(0.0, env_float("MIN_EMA_GAP_PCT", active_default(0.012, 0.010, 0.004)))  # minimum EMA8/EMA21 separation
 AVOID_OTC = env_bool("AVOID_OTC", False)
 MAX_PAIR_LOSSES_BEFORE_BLOCK = max(1, env_int("MAX_PAIR_LOSSES_BEFORE_BLOCK", 2))
+DEMO_LOSS_COOLDOWN_HOURS = max(0.25, env_float("DEMO_LOSS_COOLDOWN_HOURS", 2.0))
+ADAPTIVE_LEARNING = env_bool("ADAPTIVE_LEARNING", DEMO_FRIENDLY)
+ADAPTIVE_MIN_SAMPLES = max(4, env_int("ADAPTIVE_MIN_SAMPLES", 6))
 
 # Multi-gate "all checks must pass" filters (stricter / higher quality)
-MIN_PAYOUT_PCT = max(0, env_int("MIN_PAYOUT_PCT", _env_default("MIN_PAYOUT_PCT", 75, 80)))  # skip low-payout trades when payout is known
-MIN_DIRECTIONAL_CANDLES = max(1, min(5, env_int("MIN_DIRECTIONAL_CANDLES", 3)))  # recent pressure
-MIN_BODY_TO_RANGE_PCT = max(0.0, min(1.0, env_float("MIN_BODY_TO_RANGE_PCT", 0.30)))
-MAX_OPPOSITE_WICK_RATIO = max(0.5, env_float("MAX_OPPOSITE_WICK_RATIO", 1.1))
-MIN_SIGNAL_SCORE = max(0, min(100, env_int("MIN_SIGNAL_SCORE", _env_default("MIN_SIGNAL_SCORE", 90, 82))))  # hard floor independent of /confidence
+MIN_PAYOUT_PCT = max(0, env_int("MIN_PAYOUT_PCT", active_default(75, 80, 70)))  # skip low-payout trades when payout is known
+MIN_DIRECTIONAL_CANDLES = max(1, min(5, env_int("MIN_DIRECTIONAL_CANDLES", 2 if ACTIVE_MODE else 3)))  # recent pressure
+MIN_BODY_TO_RANGE_PCT = max(0.0, min(1.0, env_float("MIN_BODY_TO_RANGE_PCT", 0.22 if ACTIVE_MODE else 0.30)))
+MAX_OPPOSITE_WICK_RATIO = max(0.5, env_float("MAX_OPPOSITE_WICK_RATIO", 1.25 if ACTIVE_MODE else 1.1))
+MIN_SIGNAL_SCORE = max(0, min(100, env_int("MIN_SIGNAL_SCORE", active_default(90, 82, 70))))  # hard floor independent of /confidence
+DEFAULT_STRICT_QUALITY = max(0, min(100, env_int("STRICT_QUALITY_MIN", active_default(88, 84, 70))))
 PAIR_PAYOUTS = {}  # symbol -> payout percent (best-effort, runtime)
 
 if BROKER not in {"POCKET_OPTION", "IQ_OPTION"}:
@@ -211,7 +224,7 @@ if BROKER == "IQ_OPTION":
 else:
     if PocketOption is None:
         raise RuntimeError("BinaryOptionsToolsV2 is not installed. Add it to requirements.txt")
-    if not (POCKET_SSID or POCKET_PO_SESSION or (POCKET_EMAIL and POCKET_PASSWORD)) and not POCKET_TRY_DEMO:
+    if not (POCKET_SSID or POCKET_SSID_CANDIDATES or POCKET_PO_SESSION or (POCKET_EMAIL and POCKET_PASSWORD)) and not POCKET_TRY_DEMO:
         raise RuntimeError("Set POCKET_SSID (or POCKET_EMAIL + POCKET_PASSWORD), or enable POCKET_TRY_DEMO=true in Render environment settings")
 if not TG_TOKEN or not TG_CHAT_ID:
     raise RuntimeError(
@@ -237,6 +250,8 @@ state = {
     "stake_ngn": DEFAULT_STAKE_NGN,
     "ngn_per_usd": DEFAULT_NGN_PER_USD,
     "confidence": DEFAULT_CONFIDENCE,
+    "strict_quality_min": DEFAULT_STRICT_QUALITY,
+    "min_payout_pct": MIN_PAYOUT_PCT,
     "min_agreement": DEFAULT_MIN_AGREEMENT,
     "auto_trade": AUTO_TRADE,
     "max_trades_day": MAX_TRADES_DAY,
@@ -268,7 +283,10 @@ next_connection_attempt = 0.0
 seen_entries = set()
 pair_blacklist = {}  # symbol -> {"until": ts, "reason": str}
 failure_memory = []  # list of {"time": ..., "reason": ..., "symbol": ...}
-symbol_stats = {}  # symbol -> {"wins":0,"losses":0,"rejects":0,"last_reason":"","misses":0,"consecutive_losses":0}
+symbol_stats = {}  # symbol -> {"wins":0,"losses":0,"rejects":0,"last_reason":"","misses":0,"consecutive_losses":0,"rating":50,"recent":[]}
+trade_journal = []  # last settled trades: {"time","symbol","direction","score","agreement","payout","rsi","gap","pnl","won"}
+lesson_stats = {}  # "bucket_name:value" -> {"wins":N,"losses":N}
+adaptive_state = {"score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": ""}
 focus_pairs = []  # current watched pairs
 focus_meta = {}  # symbol -> {"score":0,"agreement":0,"reason":"","updated":ts}
 last_focus_refresh = 0.0
@@ -279,7 +297,7 @@ signal_confirmation_cache = {}  # symbol -> {"direction": str, "count": int, "ca
 def set_stage(stage):
     with state_lock:
         state["connection_stage"] = stage
-    log.info("IQ Option connection stage: %s", stage)
+    log.info("%s connection stage: %s", broker_label(), stage)
 
 
 def reset_daily_stats():
@@ -372,7 +390,7 @@ def can_place_real_trades():
 
 
 def load_knowledge():
-    global pair_blacklist, failure_memory, symbol_stats
+    global pair_blacklist, failure_memory, symbol_stats, trade_journal, lesson_stats, adaptive_state
     try:
         if not os.path.exists(KNOWLEDGE_FILE):
             return
@@ -381,6 +399,16 @@ def load_knowledge():
         pair_blacklist = data.get("pair_blacklist", {}) or {}
         failure_memory = data.get("failure_memory", []) or []
         symbol_stats = data.get("symbol_stats", {}) or {}
+        trade_journal = data.get("trade_journal", []) or []
+        lesson_stats = data.get("lesson_stats", {}) or {}
+        adaptive_state = data.get("adaptive_state", {}) or {
+            "score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": ""
+        }
+
+        for st in symbol_stats.values():
+            if isinstance(st, dict):
+                st.setdefault("rating", 50)
+                st.setdefault("recent", [])
 
         now_ts = time.time()
         pair_blacklist = {
@@ -403,9 +431,11 @@ def load_knowledge():
                 state["cooldown_until"] = float(daily.get("cooldown_until", 0.0) or 0.0)
 
         log.info(
-            "Loaded knowledge: %d blacklisted pairs, %d symbol stats, %d failure notes",
+            "Loaded knowledge: %d blacklisted pairs, %d symbol stats, %d journal entries, %d lessons, %d failure notes",
             len(pair_blacklist),
             len(symbol_stats),
+            len(trade_journal),
+            len(lesson_stats),
             len(failure_memory),
         )
     except Exception:
@@ -430,6 +460,9 @@ def save_knowledge():
             "pair_blacklist": pair_blacklist,
             "failure_memory": failure_memory[-80:],
             "symbol_stats": symbol_stats,
+            "trade_journal": trade_journal[-120:],
+            "lesson_stats": lesson_stats,
+            "adaptive_state": adaptive_state,
             "daily_state": daily_state,
             "focus_pairs": focus_pairs,
         }
@@ -466,14 +499,30 @@ def is_blacklisted(symbol):
 def record_symbol_result(symbol, result, reason=""):
     stats = symbol_stats.setdefault(
         symbol,
-        {"wins": 0, "losses": 0, "rejects": 0, "last_reason": "", "misses": 0, "consecutive_losses": 0},
+        {
+            "wins": 0, "losses": 0, "rejects": 0, "last_reason": "",
+            "misses": 0, "consecutive_losses": 0, "win_streak": 0,
+            "rating": 50, "recent": [], "last_win_ts": 0, "last_loss_ts": 0,
+        },
     )
+    stats.setdefault("rating", 50)
+    stats.setdefault("recent", [])
     if result in stats:
         stats[result] = int(stats.get(result, 0)) + 1
     if result == "losses":
         stats["consecutive_losses"] = int(stats.get("consecutive_losses", 0)) + 1
+        stats["win_streak"] = 0
+        stats["rating"] = max(0, int(stats.get("rating", 50)) - 12)
+        stats["last_loss_ts"] = time.time()
+        stats["recent"] = (list(stats.get("recent", [])) + ["L"])[-10:]
     elif result == "wins":
         stats["consecutive_losses"] = 0
+        stats["win_streak"] = int(stats.get("win_streak", 0)) + 1
+        stats["rating"] = min(100, int(stats.get("rating", 50)) + 6)
+        stats["last_win_ts"] = time.time()
+        stats["recent"] = (list(stats.get("recent", [])) + ["W"])[-10:]
+    elif result == "rejects":
+        stats["rating"] = max(0, int(stats.get("rating", 50)) - 2)
     if reason:
         stats["last_reason"] = reason[:200]
     symbol_stats[symbol] = stats
@@ -494,6 +543,124 @@ def is_pair_blocked_by_history(symbol):
     if rejects >= 5 and wins == 0:
         return True, f"pair blocked by repeated rejects ({rejects})"
     return False, ""
+
+
+def record_trade_lesson(symbol, signal, pnl, won, payout=None):
+    """Learn from a settled trade: journal + condition buckets + adaptive score gate."""
+    global adaptive_state
+    try:
+        sig = signal or {}
+        direction = str(sig.get("direction", "?")).upper()
+        score = int(sig.get("score", 0) or 0)
+        agree = int(sig.get("agreement", 0) or 0)
+        rsi = sig.get("rsi")
+        gap = sig.get("ema_gap_pct")
+        payout_val = payout if payout is not None else PAIR_PAYOUTS.get(symbol)
+        hour = datetime.now(timezone.utc).hour
+
+        score_b = "90+" if score >= 90 else ("85-89" if score >= 85 else "<85")
+        payout_b = (
+            "95+" if payout_val is not None and payout_val >= 95
+            else ("85-94" if payout_val is not None and payout_val >= 85
+                  else ("<85" if payout_val is not None else "unknown"))
+        )
+        buckets = {
+            "direction": direction,
+            "score": score_b,
+            "agreement": str(agree),
+            "payout": payout_b,
+            "hour_utc": f"{hour:02d}",
+        }
+
+        trade_journal.append({
+            "time": datetime.now(timezone.utc).isoformat(),
+            "symbol": symbol,
+            "direction": direction,
+            "score": score,
+            "agreement": agree,
+            "payout": round(float(payout_val), 1) if payout_val is not None else None,
+            "rsi": rsi,
+            "gap": gap,
+            "pnl": round(float(pnl), 4),
+            "won": bool(won),
+            "buckets": buckets,
+        })
+        del trade_journal[:-120]
+
+        for name, value in buckets.items():
+            key = f"{name}:{value}"
+            entry = lesson_stats.setdefault(key, {"wins": 0, "losses": 0})
+            entry["wins" if won else "losses"] = int(entry.get("wins" if won else "losses", 0)) + 1
+
+        # Adaptive gate adjustment from the most recent settled trades.
+        recent = trade_journal[-20:]
+        if len(recent) >= ADAPTIVE_MIN_SAMPLES:
+            wr = sum(1 for t in recent if t.get("won")) / len(recent)
+            if wr < 0.35:
+                delta = -6
+            elif wr < 0.50:
+                delta = -3
+            elif wr >= 0.75:
+                delta = 2
+            else:
+                delta = 0
+            adaptive_state = {
+                "score_delta": delta,
+                "sample_size": len(recent),
+                "win_rate": round(wr, 3),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+    except Exception:
+        log.exception("Failed to record trade lesson")
+
+
+def learn_summary():
+    """Compact Telegram summary of what the bot has learned from settled trades."""
+    if not trade_journal:
+        return "No settled trades learned from yet."
+    total = len(trade_journal)
+    wins = sum(1 for t in trade_journal if t.get("won"))
+    lines = [f"Learned from {total} trades | win rate {100.0 * wins / total:.1f}%"]
+    ad = adaptive_state or {}
+    if ad.get("win_rate") is not None:
+        lines.append(
+            f"Adaptive score gate: {int(ad.get('score_delta', 0)):+d} "
+            f"(last {ad.get('sample_size', 0)} trades, {100.0 * float(ad['win_rate']):.0f}% wins)"
+        )
+    for group in ("direction", "payout", "score", "agreement", "hour_utc"):
+        rows = []
+        for key, val in lesson_stats.items():
+            if not key.startswith(group + ":"):
+                continue
+            n = int(val.get("wins", 0)) + int(val.get("losses", 0))
+            if n >= 3:
+                rows.append((100.0 * val.get("wins", 0) / n, n, key.split(":", 1)[1]))
+        if rows:
+            rows.sort(reverse=True)
+            text = ", ".join(f"{v}={wr:.0f}%({n})" for wr, n, v in rows[:5])
+            lines.append(f"{group}: {text}")
+    good = sorted(
+        [(int(s.get("rating", 50)), sym) for sym, s in symbol_stats.items() if s.get("wins", 0) + s.get("losses", 0) >= 2],
+        reverse=True,
+    )
+    if good:
+        lines.append("Best pairs: " + ", ".join(f"{sym}={r}" for r, sym in good[:4]))
+        lines.append("Worst pairs: " + ", ".join(f"{sym}={r}" for r, sym in good[-4:]))
+    return "\n".join(lines)
+
+
+def journal_summary(limit=10):
+    if not trade_journal:
+        return "Trade journal is empty."
+    lines = [f"Last {min(limit, len(trade_journal))} settled trades:"]
+    for t in trade_journal[-limit:]:
+        lines.append(
+            f"- {t.get('time','')[:16]} {t.get('symbol','')} {t.get('direction','?')} "
+            f"score={t.get('score','?')} agree={t.get('agreement','?')} "
+            f"payout={t.get('payout')}% P/L={t.get('pnl',0):.2f} "
+            f"{'WIN' if t.get('won') else 'LOSS'}"
+        )
+    return "\n".join(lines)
 
 
 def record_failure(reason, symbol=""):
@@ -630,6 +797,8 @@ def status_text():
         f"Stake setting: NGN {stake_ngn:,.2f} (rate {ngn_per_usd:,.2f} NGN/USD)\n"
         f"Order amount sent: {broker_amount:,.2f} {broker_currency}\n"
         f"Minimum score: {state['confidence']}/100\n"
+        f"Strict quality floor: {state['strict_quality_min']}/100 (active mode: {ACTIVE_MODE})\n"
+        f"Min payout: {state.get('min_payout_pct', MIN_PAYOUT_PCT)}%\n"
         f"Min agreement: {min_agreement}/3\n"
         f"Signal confirmations: {signal_confirms}\n"
         f"Min EMA gap: {min_ema_gap:.3f}%\n"
@@ -643,6 +812,7 @@ def status_text():
         f"Loss cooldown: {cooldown_mins} min (left: {cooldown_left}s)\n"
         f"Consecutive failures: {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}\n"
         f"Blacklisted pairs: {len(pair_blacklist)}\n"
+        f"Learned trades: {len(trade_journal)} | adaptive delta: {int((adaptive_state or {}).get('score_delta', 0) or 0):+d}\n"
         f"Active trade: {state['active_trade']}\n"
         f"Supported symbols: {len(supported_symbols)}\n"
         f"Last signal: {state['last_signal']}\n"
@@ -655,9 +825,10 @@ def parse_amount(value):
 
 
 def handle_command(text):
+    global trade_journal, lesson_stats, adaptive_state
     parts = text.strip().split()
     if not parts:
-        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /maxdd /maxconloss /cooldown /confidence /volatility /agreement /confirm /emagap /avoidotc /focus /notify /autotrade /signal /knowledge /blacklist /clearblacklist /pause /resume"
+        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /maxdd /maxconloss /cooldown /confidence /strict /activity /volatility /agreement /confirm /emagap /avoidotc /focus /notify /autotrade /signal /knowledge /learn /journal /forget /blacklist /clearblacklist /pause /resume"
 
     command = parts[0].split("@", 1)[0].lower()
     args = parts[1:]
@@ -665,7 +836,7 @@ def handle_command(text):
     if command in {"/start", "/help"}:
         return (
             "Commands:\n"
-            "/status\n/stats\n/signal\n/focus\n/knowledge\n/blacklist\n/clearblacklist\n"
+            "/status\n/stats\n/signal\n/focus\n/knowledge\n/learn\n/journal\n/forget [all]\n/blacklist\n/clearblacklist\n"
             "/stake <ngn_amount>\n"
             "/rate <ngn_per_usd>\n"
             "/maxtrades <n>\n"
@@ -674,6 +845,8 @@ def handle_command(text):
             "/maxconloss <n>\n"
             "/cooldown <minutes>\n"
             "/confidence <0-100>\n"
+            "/strict <quality 0-100>\n"
+            "/activity <active|balanced|sniper>\n"
             "/volatility <percent>\n"
             "/agreement <2-3>\n"
             "/confirm <1-3>\n"
@@ -724,9 +897,41 @@ def handle_command(text):
             lines.append("Top risky pairs:")
             for sym, st in bad:
                 lines.append(
-                    f"- {sym}: losses={st.get('losses',0)} wins={st.get('wins',0)} rejects={st.get('rejects',0)} consec_losses={st.get('consecutive_losses',0)}"
+                    f"- {sym}: rating={st.get('rating',50)} losses={st.get('losses',0)} wins={st.get('wins',0)} "
+                    f"rejects={st.get('rejects',0)} consec_losses={st.get('consecutive_losses',0)} recent={''.join(st.get('recent',[]))}"
                 )
+        if trade_journal:
+            wins = sum(1 for t in trade_journal if t.get("won"))
+            lines.append(f"Learned: {wins}/{len(trade_journal)} wins ({100.0 * wins / len(trade_journal):.1f}%). Use /learn for details.")
         return "\n".join(lines)[:3900]
+
+    if command == "/learn":
+        return learn_summary()
+
+    if command == "/journal":
+        try:
+            limit = max(1, min(30, int(args[0]))) if args else 10
+        except (TypeError, ValueError):
+            limit = 10
+        return journal_summary(limit)
+
+    if command == "/forget":
+        if args and args[0].lower() == "all":
+            trade_journal = []
+            lesson_stats = {}
+            adaptive_state = {"score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": ""}
+            symbol_stats.clear()
+            pair_blacklist.clear()
+            failure_memory.clear()
+            save_knowledge()
+            return "All learned stats, pair ratings, blacklist and failure memory cleared."
+        trade_journal = []
+        lesson_stats = {}
+        adaptive_state = {"score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": ""}
+        for st in symbol_stats.values():
+            st["rating"] = 50
+        save_knowledge()
+        return "Learned trade lessons and adaptive gate reset (blacklist and pair records kept)."
 
     if command == "/blacklist":
         now_ts = time.time()
@@ -875,6 +1080,38 @@ def handle_command(text):
             return f"Minimum score set to {value}/100"
         except ValueError:
             return "Usage: /confidence <0-100>"
+
+    if command == "/strict":
+        if not args:
+            with state_lock:
+                return f"Strict quality floor: {state['strict_quality_min']}/100"
+        try:
+            value = int(parse_amount(args[0]))
+            if not 0 <= value <= 100:
+                return "Strict quality must be 0-100."
+            with state_lock:
+                state["strict_quality_min"] = value
+            return f"Strict quality floor set to {value}/100"
+        except ValueError:
+            return "Usage: /strict <0-100>"
+
+    if command == "/activity":
+        presets = {
+            "active":   {"confidence": 76, "strict_quality_min": 70, "min_agreement": 2, "signal_confirmations_required": 1, "min_ema_gap_pct": 0.004, "min_payout_pct": 70},
+            "balanced": {"confidence": 82, "strict_quality_min": 80, "min_agreement": 2, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.008, "min_payout_pct": 75},
+            "sniper":   {"confidence": 88, "strict_quality_min": 88, "min_agreement": 3, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.010, "min_payout_pct": 80},
+        }
+        name = (args[0].lower() if args else "active")
+        if name not in presets:
+            return "Usage: /activity <active|balanced|sniper>"
+        with state_lock:
+            state.update(presets[name])
+        return (
+            f"Activity preset '{name}' applied: score>={presets[name]['confidence']}, "
+            f"quality>={presets[name]['strict_quality_min']}, agree={presets[name]['min_agreement']}/3, "
+            f"confirm={presets[name]['signal_confirmations_required']}, "
+            f"ema_gap>={presets[name]['min_ema_gap_pct']}%, payout>={presets[name]['min_payout_pct']}%."
+        )
 
     if command == "/volatility":
         if not args:
@@ -1084,85 +1321,115 @@ def connection_worker():
             if PocketOption is None:
                 raise RuntimeError("BinaryOptionsToolsV2 is not installed (pip install BinaryOptionsToolsV2)")
 
-            # Choose account session (SSID / po_session / email+password) or guest try-demo.
-            has_account = bool(
-                POCKET_SSID or POCKET_PO_SESSION or (POCKET_EMAIL and POCKET_PASSWORD)
-            )
-            use_guest_demo = not has_account and POCKET_TRY_DEMO
-            set_stage("Creating Pocket Option client")
-            if use_guest_demo:
-                log.info("Starting Pocket Option free guest demo session (no SSID required)")
-                try:
-                    candidate = PocketOption.try_demo(POCKET_GUEST_TOKEN or None)
-                except Exception as guest_exc:
-                    log.warning("Guest token failed (%s); starting a fresh guest demo session", guest_exc)
-                    candidate = PocketOption.try_demo()
-            else:
-                ssid_raw = POCKET_SSID or POCKET_PO_SESSION
-                if not ssid_raw and POCKET_EMAIL and POCKET_PASSWORD:
-                    if pocket_option_login is None:
-                        raise RuntimeError("POCKET_EMAIL login needs the BinaryOptionsToolsV2 login helper")
-                    log.info("Logging into Pocket Option demo using POCKET_EMAIL")
-                    backend = (
-                        POCKET_LOGIN_BACKEND
-                        if POCKET_LOGIN_BACKEND in {"auto", "playwright", "capsolver", "2captcha", "nocaptchaai"}
-                        else "auto"
-                    )
-                    ssid_raw = pocket_option_login(
+            # Build account session candidates (SSID / ci_session / email+password) or guest try-demo.
+            raw_candidates = [c.strip() for c in POCKET_SSID_CANDIDATES.split("||") if c.strip()]
+            for extra in (POCKET_SSID, POCKET_PO_SESSION):
+                if extra and extra not in raw_candidates:
+                    raw_candidates.append(extra)
+            if not raw_candidates and POCKET_EMAIL and POCKET_PASSWORD:
+                if pocket_option_login is None:
+                    raise RuntimeError("POCKET_EMAIL login needs the BinaryOptionsToolsV2 login helper")
+                log.info("Logging into Pocket Option demo using POCKET_EMAIL")
+                backend = (
+                    POCKET_LOGIN_BACKEND
+                    if POCKET_LOGIN_BACKEND in {"auto", "playwright", "capsolver", "2captcha", "nocaptchaai"}
+                    else "auto"
+                )
+                raw_candidates.append(
+                    pocket_option_login(
                         POCKET_EMAIL,
                         POCKET_PASSWORD,
                         demo=True,
                         backend=backend,
                         api_key=os.getenv("POCKET_CAPTCHA_API_KEY") or None,
                     )
-                ssid = normalize_pocket_ssid(ssid_raw)
-                log.info("Using Pocket Option account session (demo-locked=%s)", POCKET_DEMO_ONLY)
-                candidate = PocketOption(ssid=ssid)
+                )
 
-            set_stage("Waiting for Pocket Option assets/payouts")
-            try:
-                candidate.wait_for_assets(timeout=45)
-            except Exception as e:
-                log.warning("wait_for_assets warning: %s", e)
+            normalized = []
+            for rc in raw_candidates:
+                nc = normalize_pocket_ssid(rc)
+                if nc and nc not in normalized:
+                    normalized.append(nc)
 
+            use_guest_demo = not normalized and POCKET_TRY_DEMO
+            set_stage("Creating Pocket Option client")
+
+            candidate = None
             symbols = set()
+            demo = None
             last_err = None
-            for _ in range(15):
+            attempts = [None] if use_guest_demo else normalized
+
+            for idx, ssid in enumerate(attempts):
+                attempt_client = None
                 try:
-                    payouts = candidate.payouts()
-                    if isinstance(payouts, dict) and payouts:
-                        symbols = {s for s in (normalize_symbol(k) for k in payouts.keys()) if s}
-                    if not symbols and hasattr(candidate, "active_assets"):
-                        assets = candidate.active_assets()
-                        if isinstance(assets, list):
-                            for a in assets:
-                                if not isinstance(a, dict):
-                                    continue
-                                for key in ("symbol", "name", "asset", "active_id"):
-                                    s = normalize_symbol(a.get(key))
-                                    if s:
-                                        symbols.add(s)
-                                        break
-                    if symbols:
-                        break
+                    if use_guest_demo:
+                        log.info("Starting Pocket Option free guest demo session (no SSID required)")
+                        try:
+                            attempt_client = PocketOption.try_demo(POCKET_GUEST_TOKEN or None)
+                        except Exception as guest_exc:
+                            log.warning("Guest token failed (%s); starting a fresh guest demo session", guest_exc)
+                            attempt_client = PocketOption.try_demo()
+                    else:
+                        log.info("Trying Pocket Option account session %d/%d", idx + 1, len(attempts))
+                        attempt_client = PocketOption(ssid=ssid)
+
+                    set_stage("Waiting for Pocket Option assets/payouts")
+                    try:
+                        attempt_client.wait_for_assets(timeout=30)
+                    except Exception as e:
+                        log.warning("wait_for_assets warning: %s", e)
+
+                    attempt_symbols = set()
+                    for _ in range(8):
+                        try:
+                            payouts = attempt_client.payouts()
+                            if isinstance(payouts, dict) and payouts:
+                                attempt_symbols = {s for s in (normalize_symbol(k) for k in payouts.keys()) if s}
+                            if not attempt_symbols and hasattr(attempt_client, "active_assets"):
+                                assets = attempt_client.active_assets()
+                                if isinstance(assets, list):
+                                    for a in assets:
+                                        if not isinstance(a, dict):
+                                            continue
+                                        for key in ("symbol", "name", "asset", "active_id"):
+                                            s = normalize_symbol(a.get(key))
+                                            if s:
+                                                attempt_symbols.add(s)
+                                                break
+                            if attempt_symbols:
+                                break
+                        except Exception as e:
+                            last_err = e
+                        time.sleep(1)
+
+                    if not attempt_symbols:
+                        raise RuntimeError(f"Could not load Pocket Option symbols/payouts. Last error: {last_err}")
+
+                    attempt_demo = None
+                    try:
+                        attempt_demo = bool(attempt_client.is_demo())
+                    except Exception:
+                        pass
+                    if POCKET_DEMO_ONLY and attempt_demo is False:
+                        raise RuntimeError("Pocket Option account is LIVE but POCKET_DEMO_ONLY=true. Refusing to trade.")
+
+                    candidate = attempt_client
+                    symbols = attempt_symbols
+                    demo = attempt_demo
+                    log.info("Pocket Option session %d/%d succeeded", idx + 1, len(attempts))
+                    break
                 except Exception as e:
                     last_err = e
-                time.sleep(1)
+                    log.warning("Pocket Option session attempt %d/%d failed: %s", idx + 1, len(attempts), e)
+                    if attempt_client is not None:
+                        try:
+                            attempt_client.shutdown()
+                        except Exception:
+                            pass
 
-            if not symbols:
-                raise RuntimeError(f"Could not load Pocket Option symbols/payouts. Last error: {last_err}")
-
-            demo = None
-            try:
-                demo = bool(candidate.is_demo())
-            except Exception:
-                demo = None
-            if POCKET_DEMO_ONLY and demo is False:
-                try:
-                    candidate.shutdown()
-                except Exception:
-                    pass
-                raise RuntimeError("Pocket Option account is LIVE but POCKET_DEMO_ONLY=true. Refusing to trade.")
+            if candidate is None:
+                raise RuntimeError(f"All Pocket Option session attempts failed. Last error: {last_err}")
 
             api = candidate
             supported_symbols = symbols
@@ -1665,10 +1932,48 @@ def gate_market_safety(symbol):
     blocked, why = is_pair_blocked_by_history(symbol)
     if blocked:
         return False, why
+    rating = int(symbol_stats.get(symbol, {}).get("rating", 50))
+    if rating <= 15:
+        return False, f"pair rating too low ({rating}/100)"
+    with state_lock:
+        min_payout = int(state.get("min_payout_pct", MIN_PAYOUT_PCT))
     payout = PAIR_PAYOUTS.get(symbol)
-    if payout is not None and payout < MIN_PAYOUT_PCT:
-        return False, f"low payout {payout:.0f}% < {MIN_PAYOUT_PCT}%"
+    if payout is not None and payout < min_payout:
+        return False, f"low payout {payout:.0f}% < {min_payout}%"
     return True, "market ok"
+
+
+def compute_quality_score(symbol, signal):
+    """Composite strictness score (0-100) from all signal quality factors.
+
+    One strict bar built from multiple factors: strong features can compensate
+    for a marginal one, while weak setups still fail the quality threshold.
+    """
+    if not signal:
+        return 0.0
+    q = float(signal.get("score", 0) or 0)
+    agree = int(signal.get("agreement", 0) or 0)
+    q += (agree - 2) * 4
+    q += min(4, max(-4, int(signal.get("support_candles", 0) or 0) - 3))
+    q += float(signal.get("body_strength", 0) or 0) * 4
+    gap = float(signal.get("ema_gap_pct", 0) or 0)
+    q += 3 if gap >= 0.010 else (1 if gap >= 0.004 else -3)
+    rsi = signal.get("rsi")
+    if rsi is not None:
+        try:
+            rsi = float(rsi)
+            if 40 <= rsi <= 70:
+                q += 2
+            elif rsi < 25 or rsi > 80:
+                q -= 4
+        except (TypeError, ValueError):
+            pass
+    payout = PAIR_PAYOUTS.get(symbol)
+    if payout is not None:
+        q += 4 if payout >= 90 else (2 if payout >= 80 else (-4 if payout < 75 else 0))
+    rating = int(symbol_stats.get(symbol, {}).get("rating", 50))
+    q -= max(0, 50 - rating) * 0.15
+    return round(max(0.0, min(100.0, q)), 1)
 
 
 def gate_signal_quality(symbol, signal):
@@ -1676,7 +1981,11 @@ def gate_signal_quality(symbol, signal):
     with state_lock:
         min_agreement = int(state["min_agreement"])
         min_score = int(state["confidence"])
-    hard_floor = max(min_score, MIN_SIGNAL_SCORE)
+        strict_quality_min = int(state["strict_quality_min"])
+    delta = 0
+    if ADAPTIVE_LEARNING and int((adaptive_state or {}).get("sample_size", 0) or 0) >= ADAPTIVE_MIN_SAMPLES:
+        delta = int((adaptive_state or {}).get("score_delta", 0) or 0)
+    hard_floor = max(70, min_score + delta)
     if not signal:
         return False, "no signal"
     if signal.get("agreement", 0) < min_agreement:
@@ -1687,7 +1996,10 @@ def gate_signal_quality(symbol, signal):
     ok, count, required = confirm_signal(symbol, signal)
     if not ok:
         return False, f"waiting confirmation {count}/{required}"
-    return True, "signal ok"
+    quality = compute_quality_score(symbol, signal)
+    if quality < strict_quality_min:
+        return False, f"quality {quality:.1f} < {strict_quality_min}"
+    return True, f"signal ok (quality {quality:.1f})"
 
 
 def make_signal(symbol):
@@ -1818,7 +2130,13 @@ def refresh_focus_pairs(open_pairs, force=False):
     if scheduled_shift:
         fresh = [p for p in candidates if p not in previous]
         candidates = fresh if len(fresh) >= FOCUS_PAIRS_MAX else candidates
-    random.shuffle(candidates)
+    # Prioritize high-payout, high-rating pairs before spending candle API calls.
+    def _quick_score(sym):
+        pay = PAIR_PAYOUTS.get(sym) or 0
+        rating = int(symbol_stats.get(sym, {}).get("rating", 50))
+        return pay * 0.5 + rating * 0.5 + random.uniform(0, 12)
+
+    candidates.sort(key=_quick_score, reverse=True)
     candidates = candidates[:DISCOVERY_BATCH_SIZE]
 
     ranked = []
@@ -1854,8 +2172,15 @@ def refresh_focus_pairs(open_pairs, force=False):
             continue
         seen.add(sym)
         stats = symbol_stats.get(sym, {})
-        penalty = int(stats.get("losses", 0)) * 10 + int(stats.get("rejects", 0)) * 3 + int(stats.get("consecutive_losses", 0)) * 12
-        unique.append((sym, score - penalty, agree, score, reason))
+        rating = int(stats.get("rating", 50))
+        penalty = (
+            int(stats.get("losses", 0)) * 10
+            + int(stats.get("rejects", 0)) * 3
+            + int(stats.get("consecutive_losses", 0)) * 12
+            + max(0, 50 - rating) // 2
+        )
+        bonus = max(0, rating - 50) // 3
+        unique.append((sym, score - penalty + bonus, agree, score, reason))
 
     unique.sort(key=lambda x: (x[2], x[1], x[3]), reverse=True)
     new_focus = [sym for sym, *_ in unique[:FOCUS_PAIRS_MAX]]
@@ -2146,15 +2471,26 @@ def place_trade(symbol, signal):
                 max_daily_drawdown = float(state["max_daily_drawdown"])
                 pnl_today = state["pnl_today"]
                 record_symbol_result(symbol, "losses", f"Loss P/L {pnl:.2f}")
+                record_trade_lesson(symbol, signal, pnl, False, PAIR_PAYOUTS.get(symbol))
                 prior_losses = int(symbol_stats.get(symbol, {}).get("losses", 1))
-                days = REPEAT_LOSS_BLACKLIST_DAYS if prior_losses >= 2 else LOSS_BLACKLIST_DAYS
-                blacklist_pair(symbol, days * 24 * 60, f"Loss P/L {pnl:.2f}")
+                if DEMO_FRIENDLY and prior_losses <= 1 and os.getenv("LOSS_BLACKLIST_DAYS") is None:
+                    # Demo learning: short cooldown on first loss so the bot keeps gathering data.
+                    blacklist_pair(
+                        symbol,
+                        int(DEMO_LOSS_COOLDOWN_HOURS * 60),
+                        f"Loss P/L {pnl:.2f}; short demo cooldown",
+                    )
+                    ban_txt = f"{DEMO_LOSS_COOLDOWN_HOURS:g}h"
+                else:
+                    days = REPEAT_LOSS_BLACKLIST_DAYS if prior_losses >= 2 else LOSS_BLACKLIST_DAYS
+                    blacklist_pair(symbol, days * 24 * 60, f"Loss P/L {pnl:.2f}")
+                    ban_txt = f"{days} days"
                 failure_memory.append({
                     "time": datetime.now(timezone.utc).isoformat(),
                     "symbol": symbol,
-                    "reason": f"Settled loss P/L {pnl:.2f}; blacklisted {days} days",
+                    "reason": f"Settled loss P/L {pnl:.2f}; blacklisted {ban_txt}",
                 })
-                loss_note = f" (pair blacklisted {days} days)"
+                loss_note = f" (pair blacklisted {ban_txt})"
                 pause_reason = ""
                 if losses >= max_losses:
                     pause_reason = f"Daily loss limit reached ({losses}/{max_losses})"
@@ -2167,6 +2503,7 @@ def place_trade(symbol, signal):
                 losses = state["losses_today"]
                 max_losses = state["max_losses_day"]
                 record_symbol_result(symbol, "wins", f"Win P/L {pnl:.2f}")
+                record_trade_lesson(symbol, signal, pnl, True, PAIR_PAYOUTS.get(symbol))
                 loss_note = ""
                 pause_reason = ""
             save_knowledge()
