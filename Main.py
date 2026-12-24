@@ -204,6 +204,44 @@ MIN_SIGNAL_SCORE = max(0, min(100, env_int("MIN_SIGNAL_SCORE", active_default(90
 DEFAULT_STRICT_QUALITY = max(0, min(100, env_int("STRICT_QUALITY_MIN", active_default(88, 84, 70))))
 PAIR_PAYOUTS = {}  # symbol -> payout percent (best-effort, runtime)
 
+STRATEGY_PLAYBOOK = [
+    {
+        "name": "Multi-timeframe trend confluence",
+        "type": "trend",
+        "when": "5m/2m/1m agree on direction (EMA8/EMA21).",
+        "action": "Trade continuation only when EMA gap and candle body confirm.",
+        "avoid": "No trade when timeframes disagree or EMA gap is flat.",
+    },
+    {
+        "name": "Trend pullback continuation",
+        "type": "pullback",
+        "when": "5m trend is clear; 1m pulls back toward EMA then resumes.",
+        "action": "Allow entry after pullback resumes in trend direction (strict quality still required).",
+        "avoid": "No late entry after an overextended candle.",
+    },
+    {
+        "name": "Breakout momentum",
+        "type": "breakout",
+        "when": "Price breaks recent range with strong body and no big opposite wick.",
+        "action": "Take only clean breakout candles; reject false/weak breaks.",
+        "avoid": "No trade in tight chop or spike-only candles.",
+    },
+    {
+        "name": "Mean reversion (range only)",
+        "type": "mean_reversion",
+        "when": "Market is ranging (not trending) and RSI is stretched.",
+        "action": "Conservative reversion only when quality is high and risk is controlled.",
+        "avoid": "Never fade a strong 5m trend.",
+    },
+    {
+        "name": "No-trade risk rules",
+        "type": "risk",
+        "when": "News/unknown volatility, bad payout, low liquidity, or repeated pair losses.",
+        "action": "Skip trade, rotate pair, cooldown/blacklist, preserve capital.",
+        "avoid": "Never martingale; never revenge-trade after loss.",
+    },
+]
+
 if BROKER not in {"POCKET_OPTION", "IQ_OPTION"}:
     raise ValueError("BROKER must be POCKET_OPTION or IQ_OPTION")
 if IQ_BALANCE_MODE not in {"PRACTICE", "REAL"}:
@@ -614,10 +652,52 @@ def record_trade_lesson(symbol, signal, pnl, won, payout=None):
         log.exception("Failed to record trade lesson")
 
 
+def playbook_summary():
+    lines = [f"Strategy playbook ({len(STRATEGY_PLAYBOOK)}):"]
+    for s in STRATEGY_PLAYBOOK:
+        lines.append(f"- {s['name']} [{s['type']}]: {s['action']}")
+    lines.append("Rule: never martingale; no guaranteed wins; risk control first.")
+    return "\n".join(lines)
+
+
 def learn_summary():
     """Compact Telegram summary of what the bot has learned from settled trades."""
-    if not trade_journal:
-        return "No settled trades learned from yet."
+    lines = []
+    ad = adaptive_state or {}
+    if trade_journal:
+        total = len(trade_journal)
+        wins = sum(1 for t in trade_journal if t.get("won"))
+        lines = [f"Learned from {total} trades | win rate {100.0 * wins / total:.1f}%"]
+        if ad.get("win_rate") is not None:
+            lines.append(
+                f"Adaptive score gate: {int(ad.get('score_delta', 0)):+d} "
+                f"(last {ad.get('sample_size', 0)} trades, {100.0 * float(ad['win_rate']):.0f}% wins)"
+            )
+        for group in ("direction", "payout", "score", "agreement", "hour_utc"):
+            rows = []
+            for key, val in lesson_stats.items():
+                if not key.startswith(group + ":"):
+                    continue
+                n = int(val.get("wins", 0)) + int(val.get("losses", 0))
+                if n >= 3:
+                    rows.append((100.0 * val.get("wins", 0) / n, n, key.split(":", 1)[1]))
+            if rows:
+                rows.sort(reverse=True)
+                text = ", ".join(f"{v}={wr:.0f}%({n})" for wr, n, v in rows[:5])
+                lines.append(f"{group}: {text}")
+        good = sorted(
+            [(int(s.get("rating", 50)), sym) for sym, s in symbol_stats.items() if s.get("wins", 0) + s.get("losses", 0) >= 2],
+            reverse=True,
+        )
+        if good:
+            lines.append("Best pairs: " + ", ".join(f"{sym}={r}" for r, sym in good[:4]))
+            lines.append("Worst pairs: " + ", ".join(f"{sym}={r}" for r, sym in good[-4:]))
+    else:
+        lines = ["No settled trades learned from yet."]
+
+    lines.append("")
+    lines.append(playbook_summary())
+    return "\n".join(lines)
     total = len(trade_journal)
     wins = sum(1 for t in trade_journal if t.get("won"))
     lines = [f"Learned from {total} trades | win rate {100.0 * wins / total:.1f}%"]
@@ -836,7 +916,7 @@ def handle_command(text):
     if command in {"/start", "/help"}:
         return (
             "Commands:\n"
-            "/status\n/stats\n/signal\n/focus\n/knowledge\n/learn\n/journal\n/forget [all]\n/blacklist\n/clearblacklist\n"
+            "/status\n/stats\n/signal\n/focus\n/knowledge\n/learn\n/playbook\n/journal\n/forget [all]\n/blacklist\n/clearblacklist\n"
             "/stake <ngn_amount>\n"
             "/rate <ngn_per_usd>\n"
             "/maxtrades <n>\n"
@@ -907,6 +987,9 @@ def handle_command(text):
 
     if command == "/learn":
         return learn_summary()
+
+    if command == "/playbook":
+        return playbook_summary()
 
     if command == "/journal":
         try:
