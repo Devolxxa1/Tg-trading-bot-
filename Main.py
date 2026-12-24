@@ -41,6 +41,8 @@ def normalize_pocket_ssid(raw):
     Newer web browsers emit "sessionToken" instead, which the library rejects.
     """
     text = (raw or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1].strip()
     if not text:
         return ""
     text = re.sub(r"^42\[['\"]?auth['\"]?\s*,", '42["auth",', text)
@@ -158,7 +160,7 @@ def active_default(strict_value, demo_value, active_value):
 DEFAULT_STAKE_NGN = env_float("STAKE_NGN", env_float("STAKE", 16000.0))
 DEFAULT_NGN_PER_USD = env_float("NGN_PER_USD", 1600.0)
 DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", active_default(92, 86, 76))))
-DEFAULT_MIN_AGREEMENT = max(2, min(3, env_int("MIN_AGREEMENT", active_default(3, 2, 2))))
+DEFAULT_MIN_AGREEMENT = max(1, min(2, env_int("MIN_AGREEMENT", active_default(3, 2, 2))))
 MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", active_default(2, 12, 25)))
 MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", active_default(1, 4, 6)))
 LOSS_COOLDOWN_MINUTES = max(0, env_int("LOSS_COOLDOWN_MINUTES", active_default(60, 5, 3)))
@@ -166,20 +168,21 @@ SCAN_SECONDS = max(3, env_int("SCAN_SECONDS", 5 if ACTIVE_MODE else 10))
 CONNECT_RETRY_SECONDS = max(10, env_int("CONNECT_RETRY_SECONDS", 30))
 PORT = env_int("PORT", 10000)
 
-TIMEFRAMES = (60, 120, 300)
-CANDLE_COUNT = 100
+# Pocket Option supported candle periods; 5m trend anchor + 1m confirmation.
+TIMEFRAMES = (60, 300)
+CANDLE_COUNT = 60
 MARKET_REFRESH_SECONDS = 300
 LOSS_BLACKLIST_DAYS = max(1, env_int("LOSS_BLACKLIST_DAYS", 7))
 REPEAT_LOSS_BLACKLIST_DAYS = max(7, env_int("REPEAT_LOSS_BLACKLIST_DAYS", 30))
 NOT_FOUND_BLACKLIST_HOURS = max(1, env_int("NOT_FOUND_BLACKLIST_HOURS", 24))
 MAX_CONSECUTIVE_FAILURES = max(1, env_int("MAX_CONSECUTIVE_FAILURES", 3))
-MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", _env_default("MAX_VOLATILITY_PCT", 0.08, 0.10))
+MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", _env_default("MAX_VOLATILITY_PCT", 0.08, 0.35))
 MAX_LAST_CANDLE_SPIKE = env_float("MAX_LAST_CANDLE_SPIKE", 1.5)
-MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", 4))  # direction flips in recent candles
+MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", active_default(4, 6, 8)))  # direction flips in recent candles
 FOCUS_PAIRS_MAX = max(1, env_int("FOCUS_PAIRS_MAX", 1))
 FOCUS_REFRESH_MIN_SECONDS = max(30, env_int("FOCUS_REFRESH_MIN_SECONDS", 60 if ACTIVE_MODE else 300))
 FOCUS_REFRESH_MAX_SECONDS = max(FOCUS_REFRESH_MIN_SECONDS, env_int("FOCUS_REFRESH_MAX_SECONDS", 180 if ACTIVE_MODE else 600))
-DISCOVERY_BATCH_SIZE = max(FOCUS_PAIRS_MAX, env_int("DISCOVERY_BATCH_SIZE", 24 if ACTIVE_MODE else 12))
+DISCOVERY_BATCH_SIZE = max(FOCUS_PAIRS_MAX, env_int("DISCOVERY_BATCH_SIZE", 12 if ACTIVE_MODE else 12))
 MAX_PAIR_MISSES = max(1, env_int("MAX_PAIR_MISSES", 2 if ACTIVE_MODE else 2))
 DEFAULT_TG_VERBOSE = env_bool("TG_VERBOSE", False)
 KNOWLEDGE_FILE = os.getenv("KNOWLEDGE_FILE", "bot_knowledge.json")
@@ -305,6 +308,7 @@ state = {
     "tg_verbose": DEFAULT_TG_VERBOSE,
     "active_trade": False,
     "last_signal": "No signal scanned yet",
+    "last_scan": "Starting scanner",
     "last_error": "",
     "trades_today": 0,
     "losses_today": 0,
@@ -879,7 +883,7 @@ def status_text():
         f"Minimum score: {state['confidence']}/100\n"
         f"Strict quality floor: {state['strict_quality_min']}/100 (active mode: {ACTIVE_MODE})\n"
         f"Min payout: {state.get('min_payout_pct', MIN_PAYOUT_PCT)}%\n"
-        f"Min agreement: {min_agreement}/3\n"
+        f"Min agreement: {min_agreement}/2 (5m + 1m)\n"
         f"Signal confirmations: {signal_confirms}\n"
         f"Min EMA gap: {min_ema_gap:.3f}%\n"
         f"Max volatility: {max_vol:.3f}% avg range\n"
@@ -896,6 +900,7 @@ def status_text():
         f"Active trade: {state['active_trade']}\n"
         f"Supported symbols: {len(supported_symbols)}\n"
         f"Last signal: {state['last_signal']}\n"
+        f"Last scan: {state.get('last_scan', '') or 'None'}\n"
         f"Last error: {state['last_error'] or 'None'}"
     )
 
@@ -956,7 +961,9 @@ def handle_command(text):
 
     if command == "/focus":
         if not focus_pairs:
-            return "No focus pairs selected yet."
+            with state_lock:
+                last_scan = state.get("last_scan", "")
+            return f"No focus pairs selected yet. {last_scan}".strip()
         shift_left = max(0, int(next_focus_shift_at - time.time()))
         lines = [f"Focus pairs ({len(focus_pairs)}/{FOCUS_PAIRS_MAX}) | next shift in {shift_left}s:"]
         for sym in focus_pairs:
@@ -1182,7 +1189,7 @@ def handle_command(text):
         presets = {
             "active":   {"confidence": 76, "strict_quality_min": 70, "min_agreement": 2, "signal_confirmations_required": 1, "min_ema_gap_pct": 0.004, "min_payout_pct": 70},
             "balanced": {"confidence": 82, "strict_quality_min": 80, "min_agreement": 2, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.008, "min_payout_pct": 75},
-            "sniper":   {"confidence": 88, "strict_quality_min": 88, "min_agreement": 3, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.010, "min_payout_pct": 80},
+            "sniper":   {"confidence": 88, "strict_quality_min": 88, "min_agreement": 2, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.010, "min_payout_pct": 80},
         }
         name = (args[0].lower() if args else "active")
         if name not in presets:
@@ -1191,7 +1198,7 @@ def handle_command(text):
             state.update(presets[name])
         return (
             f"Activity preset '{name}' applied: score>={presets[name]['confidence']}, "
-            f"quality>={presets[name]['strict_quality_min']}, agree={presets[name]['min_agreement']}/3, "
+            f"quality>={presets[name]['strict_quality_min']}, agree={presets[name]['min_agreement']}/2, "
             f"confirm={presets[name]['signal_confirmations_required']}, "
             f"ema_gap>={presets[name]['min_ema_gap_pct']}%, payout>={presets[name]['min_payout_pct']}%."
         )
@@ -1213,16 +1220,16 @@ def handle_command(text):
     if command == "/agreement":
         if not args:
             with state_lock:
-                return f"Min agreement: {state['min_agreement']}/3"
+                return f"Min agreement: {state['min_agreement']}/2 (5m + 1m)"
         try:
             value = int(parse_amount(args[0]))
-            if value not in (2, 3):
-                return "Agreement must be 2 or 3. Use 3 for stricter/smarter entries."
+            if value not in (1, 2):
+                return "Agreement must be 1 or 2 (5m trend + 1m confirmation)."
             with state_lock:
                 state["min_agreement"] = value
-            return f"Min agreement set to {value}/3."
+            return f"Min agreement set to {value}/2."
         except ValueError:
-            return "Usage: /agreement <2-3>"
+            return "Usage: /agreement <1-2>"
 
     if command == "/confirm":
         if not args:
@@ -1362,6 +1369,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                     f"connection_stage={state['connection_stage']}\n"
                     f"supported_symbols={len(supported_symbols)}\n"
                     f"focus_pairs={','.join(focus_pairs)}\n"
+                    f"last_scan={state.get('last_scan', '')[:300]}\n"
                     f"trades_today={state['trades_today']}\n"
                     f"losses_today={state['losses_today']}\n"
                     f"pnl_today={state['pnl_today']:.2f}\n"
@@ -1466,7 +1474,7 @@ def connection_worker():
                     attempt_symbols = set()
                     for _ in range(8):
                         try:
-                            payouts = attempt_client.payouts()
+                            payouts = run_with_timeout(attempt_client.payouts, 15, timeout=10)
                             if isinstance(payouts, dict) and payouts:
                                 attempt_symbols = {s for s in (normalize_symbol(k) for k in payouts.keys()) if s}
                             if not attempt_symbols and hasattr(attempt_client, "active_assets"):
@@ -1654,8 +1662,12 @@ def closed_candles(candles, interval):
     return sorted(result, key=lambda c: int(c.get("from", c.get("at", 0))))
 
 
-def is_unstable_market(opens, closes, highs, lows):
-    """Chart-safety gate: blocks volatile/choppy/flat/noisy markets."""
+def is_unstable_market(opens, closes, highs, lows, strict_chop=True):
+    """Chart-safety gate: blocks volatile/spiky/choppy/flat/noisy markets.
+
+    strict_chop=True applies chop/noise/flat vetoes to the 5m trend anchor;
+    lower-timeframe confirmation only checks volatility and candle spikes.
+    """
     if len(closes) < 20:
         return True, "not enough candles"
 
@@ -1676,6 +1688,9 @@ def is_unstable_market(opens, closes, highs, lows):
     last_range = ranges[-1]
     if avg_range > 0 and (last_range / avg_range) > MAX_LAST_CANDLE_SPIKE:
         return True, "last candle spike (rug-pull style move)"
+
+    if not strict_chop:
+        return False, ""
 
     # Choppy/unstable: too many direction flips in recent candles.
     flips = 0
@@ -1706,7 +1721,9 @@ def is_unstable_market(opens, closes, highs, lows):
     return False, ""
 
 
-def score_candles(candles, interval, higher_direction=None):
+def score_candles(candles, interval, higher_direction=None, strict_entry=True):
+    """Score a timeframe. strict_entry applies the full entry vetoes to the 5m anchor;
+    lower timeframes only confirm trend direction (no chop veto on 1m)."""
     candles = closed_candles(candles, interval)
     if len(candles) < 30:
         return None
@@ -1719,7 +1736,7 @@ def score_candles(candles, interval, higher_direction=None):
     except (KeyError, TypeError, ValueError):
         return None
 
-    unstable, reason = is_unstable_market(opens, closes, highs, lows)
+    unstable, reason = is_unstable_market(opens, closes, highs, lows, strict_chop=strict_entry)
     if unstable:
         return {"unstable": True, "reason": reason}
 
@@ -1748,55 +1765,64 @@ def score_candles(candles, interval, higher_direction=None):
     ):
         score += 15
 
-    # RSI momentum gate (strict)
-    if direction == "call" and 52 <= current_rsi <= 68:
-        score += 15
-    elif direction == "put" and 32 <= current_rsi <= 48:
-        score += 15
-    else:
-        # RSI not in a clean momentum zone
-        return None
-
     candle_range = max(highs[-1] - lows[-1], 1e-12)
     body_strength = abs(closes[-1] - opens[-1]) / candle_range
-    candle_matches = (
-        (direction == "call" and closes[-1] > opens[-1])
-        or (direction == "put" and closes[-1] < opens[-1])
-    )
-    if not candle_matches:
-        return None
-    if body_strength < MIN_BODY_TO_RANGE_PCT:
-        return None
-    score += int(15 * min(body_strength, 1.0))
-
-    # "Invert sales / pressure" gate: recent candles must support direction.
     recent = list(zip(opens[-4:], closes[-4:]))
     support = sum(1 for o, c in recent if (c >= o if direction == "call" else c <= o))
-    if support < MIN_DIRECTIONAL_CANDLES:
-        return None
 
-    # Reject if latest candle goes strongly against direction (wick/reversal pressure = rug-pull trap)
-    if direction == "call":
-        upper_wick = highs[-1] - max(closes[-1], opens[-1])
-        lower_wick = min(closes[-1], opens[-1]) - lows[-1]
-        if upper_wick > abs(closes[-1] - opens[-1]) * MAX_OPPOSITE_WICK_RATIO:
+    if strict_entry:
+        # RSI momentum gate (strict, 5m anchor)
+        if direction == "call" and 52 <= current_rsi <= 68:
+            score += 15
+        elif direction == "put" and 32 <= current_rsi <= 48:
+            score += 15
+        else:
+            return None  # RSI not in a clean momentum zone
+
+        candle_matches = (
+            (direction == "call" and closes[-1] > opens[-1])
+            or (direction == "put" and closes[-1] < opens[-1])
+        )
+        if not candle_matches:
             return None
-        # also reject if bearish pressure dominates the candle
-        if upper_wick > lower_wick * 1.8:
+        if body_strength < MIN_BODY_TO_RANGE_PCT:
             return None
+        score += int(15 * min(body_strength, 1.0))
+
+        # "Invert sales / pressure" gate: recent candles must support direction.
+        if support < MIN_DIRECTIONAL_CANDLES:
+            return None
+
+        # Reject if latest candle goes strongly against direction (wick/reversal pressure).
+        if direction == "call":
+            upper_wick = highs[-1] - max(closes[-1], opens[-1])
+            lower_wick = min(closes[-1], opens[-1]) - lows[-1]
+            if upper_wick > abs(closes[-1] - opens[-1]) * MAX_OPPOSITE_WICK_RATIO:
+                return None
+            if upper_wick > lower_wick * 1.8:
+                return None
+        else:
+            lower_wick = min(closes[-1], opens[-1]) - lows[-1]
+            upper_wick = highs[-1] - max(closes[-1], opens[-1])
+            if lower_wick > abs(closes[-1] - opens[-1]) * MAX_OPPOSITE_WICK_RATIO:
+                return None
+            if lower_wick > upper_wick * 1.8:
+                return None
+
+        # Don't enter after an overextended move (late ape-in protection).
+        last_move_pct = abs(closes[-1] - opens[-1]) / max(abs(closes[-1]), 1e-12) * 100.0
+        avg_body_pct = (sum(abs(c - o) for o, c in zip(opens[-10:], closes[-10:])) / 10) / max(abs(closes[-1]), 1e-12) * 100.0
+        if avg_body_pct > 0 and last_move_pct > avg_body_pct * 2.8:
+            return {"unstable": True, "reason": "overextended candle (late entry risk)"}
     else:
-        lower_wick = min(closes[-1], opens[-1]) - lows[-1]
-        upper_wick = highs[-1] - max(closes[-1], opens[-1])
-        if lower_wick > abs(closes[-1] - opens[-1]) * MAX_OPPOSITE_WICK_RATIO:
-            return None
-        if lower_wick > upper_wick * 1.8:
-            return None
-
-    # Don't enter after an overextended move (late ape-in protection)
-    last_move_pct = abs(closes[-1] - opens[-1]) / max(abs(closes[-1]), 1e-12) * 100.0
-    avg_body_pct = (sum(abs(c - o) for o, c in zip(opens[-10:], closes[-10:])) / 10) / max(abs(closes[-1]), 1e-12) * 100.0
-    if avg_body_pct > 0 and last_move_pct > avg_body_pct * 2.8:
-        return {"unstable": True, "reason": "overextended candle (late entry risk)"}
+        # 1m confirmation: EMA trend + RSI leaning the right way + price above/below EMA.
+        if direction == "call":
+            if current_rsi < 48 or closes[-1] <= slow:
+                return {"unstable": True, "reason": "1m confirmation weak"}
+        else:
+            if current_rsi > 52 or closes[-1] >= slow:
+                return {"unstable": True, "reason": "1m confirmation weak"}
+        score += 10
 
     if higher_direction:
         if direction == higher_direction:
@@ -1848,7 +1874,7 @@ def get_open_binary_pairs():
     if BROKER == "POCKET_OPTION":
         payout_map = {}
         try:
-            payouts = api.payouts() if hasattr(api, "payouts") else {}
+            payouts = run_with_timeout(api.payouts, 15, timeout=10) if hasattr(api, "payouts") else {}
         except Exception:
             payouts = {}
         if isinstance(payouts, dict):
@@ -1967,20 +1993,22 @@ def get_candles(symbol, interval):
 
     if BROKER == "POCKET_OPTION":
         errors = []
-        # Primary BinaryOptionsToolsV2 sync API: candles(asset, period, count)
+        # get_candles_advanced() is a fast single HTTP history call (~0.5s per timeframe).
+        # candles_many() is a cached snapshot fallback; candles() opens a live tick feed
+        # and can stall when scanning many pairs, so it is a last resort.
         attempts = [
+            ("get_candles_advanced", (symbol, interval, CANDLE_COUNT * interval, int(time.time())), {}),
+            ("candles_many", ([symbol], interval), {"count": CANDLE_COUNT, "timeout": 12}),
             ("candles", (symbol, interval, CANDLE_COUNT), {}),
-            ("candles_many", ([symbol], interval), {"count": CANDLE_COUNT}),
-            ("get_candles", (symbol, interval, CANDLE_COUNT), {}),
         ]
         for name, args, kwargs in attempts:
             fn = getattr(api, name, None)
             if fn is None:
                 continue
             try:
-                raw = fn(*args, **kwargs)
+                raw = run_with_timeout(fn, 18, *args, **kwargs)
                 candles = _normalize_candles(raw)
-                if isinstance(raw, dict):
+                if not candles and isinstance(raw, dict):
                     candles = _normalize_candles(raw.get(symbol) or raw)
                 if candles:
                     return candles
@@ -1997,14 +2025,12 @@ def get_candles(symbol, interval):
     return candles
 
 
-def gate_scan_chart(symbol, five_min, one_min, two_min):
-    """Gate 1/3: chart + trend quality. ANY fail => NO TRADE."""
+def gate_scan_chart(symbol, five_min, one_min):
+    """Gate 1/3: chart + trend quality. 5m must be clean and 1m must confirm."""
     if not five_min or five_min.get("unstable"):
-        return False, f"5m chart unsafe: {(five_min or {}).get('reason','no signal')}"
+        return False, f"5m chart unsafe: {(five_min or {}).get('reason','no setup')}"
     if not one_min or one_min.get("unstable"):
-        return False, f"1m chart unsafe: {(one_min or {}).get('reason','no signal')}"
-    if not two_min or two_min.get("unstable"):
-        return False, f"2m chart unsafe: {(two_min or {}).get('reason','no signal')}"
+        return False, f"1m confirmation: {(one_min or {}).get('reason','no setup')}"
     return True, "chart ok"
 
 
@@ -2088,26 +2114,25 @@ def gate_signal_quality(symbol, signal):
 def make_signal(symbol):
     candle_sets = {interval: get_candles(symbol, interval) for interval in TIMEFRAMES}
 
-    five_min = score_candles(candle_sets[300], 300)
-    one_min = score_candles(candle_sets[60], 60)
-    two_min = score_candles(candle_sets[120], 120)
+    five_min = score_candles(candle_sets[300], 300, strict_entry=True)
+    one_min = score_candles(candle_sets[60], 60, higher_direction=(five_min or {}).get("direction"), strict_entry=False)
 
-    chart_ok, chart_reason = gate_scan_chart(symbol, five_min, one_min, two_min)
+    chart_ok, chart_reason = gate_scan_chart(symbol, five_min, one_min)
     if not chart_ok:
-        # Save reason for /focus visibility
         signal_confirmation_cache.pop(symbol, None)
-        return None
+        return {"_reject": chart_reason}
 
-    # Require 5m trend alignment and multi-timeframe agreement for higher quality.
+    # Require 5m trend direction and 1m alignment.
+    anchor_dir = five_min["direction"]
     candidates = []
-    for result in (one_min, two_min, five_min):
+    for result in (one_min, five_min):
         if not result or result.get("unstable"):
             continue
-        if result["direction"] != five_min["direction"]:
+        if result["direction"] != anchor_dir:
             continue
         agrees = sum(
-            1 for r in (one_min, two_min, five_min)
-            if r and not r.get("unstable") and r["direction"] == result["direction"]
+            1 for r in (one_min, five_min)
+            if r and not r.get("unstable") and r["direction"] == anchor_dir
         )
         adjusted = dict(result)
         adjusted["agreement"] = agrees
@@ -2116,7 +2141,7 @@ def make_signal(symbol):
 
     if not candidates:
         signal_confirmation_cache.pop(symbol, None)
-        return None
+        return {"_reject": f"lower timeframes disagree with 5m {anchor_dir}"}
 
     candidates.sort(key=lambda x: (x["agreement"], x["score"]), reverse=True)
     best = candidates[0]
@@ -2168,13 +2193,15 @@ def evaluate_pair(symbol):
 
         signal = make_signal(symbol)
         if not signal:
-            # make_signal already cleared confirmation cache when appropriate
-            return None, "NO signal/chart: no clean setup", 0
+            return None, "NO signal/chart: missing candle data", 0
+        if signal.get("_reject"):
+            signal_confirmation_cache.pop(symbol, None)
+            return None, f"NO signal/chart: {signal['_reject']}", 0
 
         ok, why = gate_signal_quality(symbol, signal)
         reason = (
             f"{signal['direction'].upper()} score={signal['score']} "
-            f"agree={signal.get('agreement',0)}/3 rsi={signal.get('rsi')} gap={signal.get('ema_gap_pct')}"
+            f"agree={signal.get('agreement',0)}/2 rsi={signal.get('rsi')} gap={signal.get('ema_gap_pct')}"
         )
         payout = PAIR_PAYOUTS.get(symbol)
         if payout is not None:
@@ -2224,20 +2251,11 @@ def refresh_focus_pairs(open_pairs, force=False):
 
     ranked = []
     # Re-evaluate current focus pairs first (for refill/initial case).
-    for symbol in list(focus_pairs):
-        signal, reason, score = evaluate_pair(symbol)
-        focus_meta[symbol] = {
-            "score": score,
-            "agreement": (signal or {}).get("agreement", 0),
-            "reason": reason,
-            "updated": now,
-            "signal": signal,
-        }
-        ranked.append((symbol, score, (signal or {}).get("agreement", 0), reason))
-
-    # Discover/evaluate new candidates.
-    for symbol in candidates:
-        signal, reason, score = evaluate_pair(symbol)
+    for symbol in list(focus_pairs) + candidates:
+        try:
+            signal, reason, score = evaluate_pair(symbol)
+        except Exception as exc:
+            signal, reason, score = None, f"scan error: {str(exc)[:100]}", -1
         focus_meta[symbol] = {
             "score": score,
             "agreement": (signal or {}).get("agreement", 0),
@@ -2267,6 +2285,17 @@ def refresh_focus_pairs(open_pairs, force=False):
 
     unique.sort(key=lambda x: (x[2], x[1], x[3]), reverse=True)
     new_focus = [sym for sym, *_ in unique[:FOCUS_PAIRS_MAX]]
+    if not new_focus and open_pairs:
+        # Always keep one valid pair in focus so the scanner stays active.
+        new_focus = [sorted(open_pairs)[0]]
+
+    passed = [f"{sym} ({reason[:80]})" for sym, score, agree, _, reason in unique if score >= 0 and "PASS" in reason]
+    sample_reasons = [reason[:110] for *_, reason in unique[:3]]
+    with state_lock:
+        state["last_scan"] = (
+            f"Checked {len(ranked)} pairs | best: {', '.join(sample_reasons) or 'none'}"
+            + (f" | PASSED: {', '.join(passed[:2])}" if passed else "")
+        )[:300]
 
     changed = new_focus != focus_pairs
     focus_pairs[:] = new_focus
@@ -2435,7 +2464,7 @@ def place_trade(symbol, signal):
     with state_lock:
         stake_ngn = state["stake_ngn"]
 
-    expiry_minutes = signal["interval"] // 60
+    expiry_minutes = max(1, int(signal["interval"]) // 60)
     if expiry_minutes not in (1, 2, 5):
         with state_lock:
             state["active_trade"] = False
@@ -2452,7 +2481,7 @@ def place_trade(symbol, signal):
     payout_txt = f", payout={payout:.0f}%" if payout is not None else ""
     message = (
         f"Signal PASS (all gates): {symbol} {signal['direction'].upper()} "
-        f"score={signal['score']}/100, agreement={signal.get('agreement', 0)}/3, "
+        f"score={signal['score']}/100, agreement={signal.get('agreement', 0)}/2, "
         f"analysis={signal['interval']}s, expiry={expiry_minutes}m, RSI={signal['rsi']}{payout_txt}\n"
         f"Stake: NGN {stake_ngn:,.2f} -> {broker_amount:,.2f} {broker_currency} | {broker_label()}"
     )
@@ -2700,12 +2729,22 @@ def scanner_loop():
                     last_market_refresh = time.time() - MARKET_REFRESH_SECONDS + 30
 
             if not open_pairs:
+                with state_lock:
+                    state["last_scan"] = "Waiting for open Pocket Option payout list"
                 time.sleep(SCAN_SECONDS)
                 continue
 
-            # Keep focus list updated and limited (max 6 by default).
-            # The same 6 pairs are scanned for a 5-10 minute window, then shifted.
-            refresh_focus_pairs(open_pairs)
+            # Keep focus list updated and rotated (1 pair at a time by default).
+            try:
+                refresh_focus_pairs(open_pairs)
+            except Exception as exc:
+                log.exception("Focus refresh error")
+                with state_lock:
+                    state["last_scan"] = f"Focus refresh error: {str(exc)[:200]}"
+                if not focus_pairs:
+                    focus_pairs[:] = [sorted(open_pairs)[0]]
+                time.sleep(SCAN_SECONDS)
+                continue
 
             best_signal = None
             best_symbol = None
@@ -2760,13 +2799,15 @@ def scanner_loop():
                         message = (
                             f"{symbol} {signal['direction'].upper()} "
                             f"score={signal['score']}/100 "
-                            f"agree={signal.get('agreement',0)}/3 "
+                            f"agree={signal.get('agreement',0)}/2 "
                             f"timeframe={signal['interval']}s"
                         )
                         with state_lock:
                             state["last_signal"] = message
 
                         if signal["score"] < threshold:
+                            with state_lock:
+                                state["last_scan"] = f"{symbol} below score floor ({signal['score']} < {threshold}) | {reason}"[:300]
                             continue
 
                         if (
@@ -2826,3 +2867,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
