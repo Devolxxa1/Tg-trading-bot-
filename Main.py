@@ -159,7 +159,7 @@ def active_default(strict_value, demo_value, active_value):
 
 DEFAULT_STAKE_NGN = env_float("STAKE_NGN", env_float("STAKE", 16000.0))
 DEFAULT_NGN_PER_USD = env_float("NGN_PER_USD", 1600.0)
-DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", active_default(92, 86, 76))))
+DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", active_default(92, 86, 78))))
 DEFAULT_MIN_AGREEMENT = max(1, min(2, env_int("MIN_AGREEMENT", active_default(3, 2, 2))))
 MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", active_default(2, 12, 25)))
 MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", active_default(1, 4, 6)))
@@ -170,7 +170,7 @@ PORT = env_int("PORT", 10000)
 
 # Pocket Option supported candle periods; 5m trend anchor + 1m confirmation.
 TIMEFRAMES = (60, 300)
-CANDLE_COUNT = 60
+CANDLE_COUNT = 80
 MARKET_REFRESH_SECONDS = 300
 LOSS_BLACKLIST_DAYS = max(1, env_int("LOSS_BLACKLIST_DAYS", 7))
 REPEAT_LOSS_BLACKLIST_DAYS = max(7, env_int("REPEAT_LOSS_BLACKLIST_DAYS", 30))
@@ -199,35 +199,42 @@ ADAPTIVE_LEARNING = env_bool("ADAPTIVE_LEARNING", DEMO_FRIENDLY)
 ADAPTIVE_MIN_SAMPLES = max(4, env_int("ADAPTIVE_MIN_SAMPLES", 6))
 
 # Multi-gate "all checks must pass" filters (stricter / higher quality)
-MIN_PAYOUT_PCT = max(0, env_int("MIN_PAYOUT_PCT", active_default(75, 80, 70)))  # skip low-payout trades when payout is known
+MIN_PAYOUT_PCT = max(0, env_int("MIN_PAYOUT_PCT", active_default(80, 80, 80)))  # skip low-payout trades when payout is known
 MIN_DIRECTIONAL_CANDLES = max(1, min(5, env_int("MIN_DIRECTIONAL_CANDLES", 2 if ACTIVE_MODE else 3)))  # recent pressure
 MIN_BODY_TO_RANGE_PCT = max(0.0, min(1.0, env_float("MIN_BODY_TO_RANGE_PCT", 0.22 if ACTIVE_MODE else 0.30)))
 MAX_OPPOSITE_WICK_RATIO = max(0.5, env_float("MAX_OPPOSITE_WICK_RATIO", 1.25 if ACTIVE_MODE else 1.1))
 MIN_SIGNAL_SCORE = max(0, min(100, env_int("MIN_SIGNAL_SCORE", active_default(90, 82, 70))))  # hard floor independent of /confidence
-DEFAULT_STRICT_QUALITY = max(0, min(100, env_int("STRICT_QUALITY_MIN", active_default(88, 84, 70))))
+DEFAULT_STRICT_QUALITY = max(0, min(100, env_int("STRICT_QUALITY_MIN", active_default(88, 84, 72))))
 PAIR_PAYOUTS = {}  # symbol -> payout percent (best-effort, runtime)
 
 STRATEGY_PLAYBOOK = [
     {
         "name": "Multi-timeframe trend confluence",
-        "type": "trend",
+        "type": "trend_continuation",
         "when": "5m/2m/1m agree on direction (EMA8/EMA21).",
         "action": "Trade continuation only when EMA gap and candle body confirm.",
         "avoid": "No trade when timeframes disagree or EMA gap is flat.",
     },
     {
         "name": "Trend pullback continuation",
-        "type": "pullback",
+        "type": "pullback_resume",
         "when": "5m trend is clear; 1m pulls back toward EMA then resumes.",
         "action": "Allow entry after pullback resumes in trend direction (strict quality still required).",
         "avoid": "No late entry after an overextended candle.",
     },
     {
         "name": "Breakout momentum",
-        "type": "breakout",
+        "type": "breakout_momentum",
         "when": "Price breaks recent range with strong body and no big opposite wick.",
         "action": "Take only clean breakout candles; reject false/weak breaks.",
         "avoid": "No trade in tight chop or spike-only candles.",
+    },
+    {
+        "name": "Strong trend momentum",
+        "type": "trend_momentum",
+        "when": "5m EMA stack + MACD force strong trend; RSI outside pristine zone but still with trend.",
+        "action": "Secondary setup only: needs 15m bias match, 1m confirmation, quality floor.",
+        "avoid": "No chase after overextended candle; auto-disabled if it keeps losing.",
     },
     {
         "name": "Mean reversion (range only)",
@@ -329,6 +336,7 @@ symbol_stats = {}  # symbol -> {"wins":0,"losses":0,"rejects":0,"last_reason":""
 trade_journal = []  # last settled trades: {"time","symbol","direction","score","agreement","payout","rsi","gap","pnl","won"}
 lesson_stats = {}  # "bucket_name:value" -> {"wins":N,"losses":N}
 adaptive_state = {"score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": ""}
+strategy_loss_streak = {}  # strategy -> consecutive losses since last win
 focus_pairs = []  # current watched pairs
 focus_meta = {}  # symbol -> {"score":0,"agreement":0,"reason":"","updated":ts}
 last_focus_refresh = 0.0
@@ -589,7 +597,7 @@ def is_pair_blocked_by_history(symbol):
 
 def record_trade_lesson(symbol, signal, pnl, won, payout=None):
     """Learn from a settled trade: journal + condition buckets + adaptive score gate."""
-    global adaptive_state
+    global adaptive_state, strategy_loss_streak
     try:
         sig = signal or {}
         direction = str(sig.get("direction", "?")).upper()
@@ -606,8 +614,10 @@ def record_trade_lesson(symbol, signal, pnl, won, payout=None):
             else ("85-94" if payout_val is not None and payout_val >= 85
                   else ("<85" if payout_val is not None else "unknown"))
         )
+        strategy = str(sig.get("strategy", "trend_continuation") or "trend_continuation")
         buckets = {
             "direction": direction,
+            "strategy": strategy,
             "score": score_b,
             "agreement": str(agree),
             "payout": payout_b,
@@ -618,11 +628,15 @@ def record_trade_lesson(symbol, signal, pnl, won, payout=None):
             "time": datetime.now(timezone.utc).isoformat(),
             "symbol": symbol,
             "direction": direction,
+            "strategy": strategy,
             "score": score,
             "agreement": agree,
             "payout": round(float(payout_val), 1) if payout_val is not None else None,
             "rsi": rsi,
             "gap": gap,
+            "trend_stack": sig.get("trend_stack"),
+            "macd_aligned": sig.get("macd_aligned"),
+            "htf_bias": sig.get("htf_bias"),
             "pnl": round(float(pnl), 4),
             "won": bool(won),
             "buckets": buckets,
@@ -633,6 +647,20 @@ def record_trade_lesson(symbol, signal, pnl, won, payout=None):
             key = f"{name}:{value}"
             entry = lesson_stats.setdefault(key, {"wins": 0, "losses": 0})
             entry["wins" if won else "losses"] = int(entry.get("wins" if won else "losses", 0)) + 1
+
+        # Strategy streak guard: 2 consecutive losses of the same strategy -> 30 min cool-down.
+        prev_state = adaptive_state if isinstance(adaptive_state, dict) else {}
+        cooldowns = dict(prev_state.get("strategy_cooldowns", {}) or {})
+        if won:
+            strategy_loss_streak[strategy] = 0
+        else:
+            strategy_loss_streak[strategy] = int(strategy_loss_streak.get(strategy, 0)) + 1
+            if strategy_loss_streak[strategy] >= 2:
+                cooldowns[strategy] = time.time() + 30 * 60
+                strategy_loss_streak[strategy] = 0
+                log.info("Strategy %s cooling down for 30 min after 2 consecutive losses", strategy)
+        now_ts = time.time()
+        cooldowns = {k: v for k, v in cooldowns.items() if float(v) > now_ts}
 
         # Adaptive gate adjustment from the most recent settled trades.
         recent = trade_journal[-20:]
@@ -651,7 +679,12 @@ def record_trade_lesson(symbol, signal, pnl, won, payout=None):
                 "sample_size": len(recent),
                 "win_rate": round(wr, 3),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
+                "strategy_cooldowns": cooldowns,
             }
+        else:
+            new_state = dict(prev_state)
+            new_state["strategy_cooldowns"] = cooldowns
+            adaptive_state = new_state
     except Exception:
         log.exception("Failed to record trade lesson")
 
@@ -673,22 +706,31 @@ def learn_summary():
         wins = sum(1 for t in trade_journal if t.get("won"))
         lines = [f"Learned from {total} trades | win rate {100.0 * wins / total:.1f}%"]
         if ad.get("win_rate") is not None:
+            delta_val = int(ad.get("score_delta", 0) or 0)
             lines.append(
-                f"Adaptive score gate: {int(ad.get('score_delta', 0)):+d} "
-                f"(last {ad.get('sample_size', 0)} trades, {100.0 * float(ad['win_rate']):.0f}% wins)"
+                f"Adaptive score gate: {delta_val:+d} ({'stricter' if delta_val < 0 else ('looser' if delta_val > 0 else 'neutral')}) "
+                f"| last {ad.get('sample_size', 0)} trades, {100.0 * float(ad['win_rate']):.0f}% wins"
             )
-        for group in ("direction", "payout", "score", "agreement", "hour_utc"):
+        for group in ("strategy", "direction", "payout", "score", "agreement", "hour_utc"):
             rows = []
             for key, val in lesson_stats.items():
                 if not key.startswith(group + ":"):
                     continue
                 n = int(val.get("wins", 0)) + int(val.get("losses", 0))
-                if n >= 3:
+                if n >= 2:
                     rows.append((100.0 * val.get("wins", 0) / n, n, key.split(":", 1)[1]))
             if rows:
                 rows.sort(reverse=True)
                 text = ", ".join(f"{v}={wr:.0f}%({n})" for wr, n, v in rows[:5])
                 lines.append(f"{group}: {text}")
+        strat_lines = []
+        for sname in ("trend_continuation", "pullback_resume", "breakout_momentum", "trend_momentum"):
+            w, l, wr = strategy_performance(sname)
+            cooling, _ = strategy_cooling(sname)
+            status = "COOLING" if cooling else "active"
+            strat_lines.append(f"- {sname}: {w}W/{l}L ({100.0 * wr:.0f}%) [{status}]")
+        lines.append("Strategies:")
+        lines.extend(strat_lines)
         good = sorted(
             [(int(s.get("rating", 50)), sym) for sym, s in symbol_stats.items() if s.get("wins", 0) + s.get("losses", 0) >= 2],
             reverse=True,
@@ -701,35 +743,6 @@ def learn_summary():
 
     lines.append("")
     lines.append(playbook_summary())
-    return "\n".join(lines)
-    total = len(trade_journal)
-    wins = sum(1 for t in trade_journal if t.get("won"))
-    lines = [f"Learned from {total} trades | win rate {100.0 * wins / total:.1f}%"]
-    ad = adaptive_state or {}
-    if ad.get("win_rate") is not None:
-        lines.append(
-            f"Adaptive score gate: {int(ad.get('score_delta', 0)):+d} "
-            f"(last {ad.get('sample_size', 0)} trades, {100.0 * float(ad['win_rate']):.0f}% wins)"
-        )
-    for group in ("direction", "payout", "score", "agreement", "hour_utc"):
-        rows = []
-        for key, val in lesson_stats.items():
-            if not key.startswith(group + ":"):
-                continue
-            n = int(val.get("wins", 0)) + int(val.get("losses", 0))
-            if n >= 3:
-                rows.append((100.0 * val.get("wins", 0) / n, n, key.split(":", 1)[1]))
-        if rows:
-            rows.sort(reverse=True)
-            text = ", ".join(f"{v}={wr:.0f}%({n})" for wr, n, v in rows[:5])
-            lines.append(f"{group}: {text}")
-    good = sorted(
-        [(int(s.get("rating", 50)), sym) for sym, s in symbol_stats.items() if s.get("wins", 0) + s.get("losses", 0) >= 2],
-        reverse=True,
-    )
-    if good:
-        lines.append("Best pairs: " + ", ".join(f"{sym}={r}" for r, sym in good[:4]))
-        lines.append("Worst pairs: " + ", ".join(f"{sym}={r}" for r, sym in good[-4:]))
     return "\n".join(lines)
 
 
@@ -896,7 +909,7 @@ def status_text():
         f"Loss cooldown: {cooldown_mins} min (left: {cooldown_left}s)\n"
         f"Consecutive failures: {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}\n"
         f"Blacklisted pairs: {len(pair_blacklist)}\n"
-        f"Learned trades: {len(trade_journal)} | adaptive delta: {int((adaptive_state or {}).get('score_delta', 0) or 0):+d}\n"
+        f"Learned trades: {len(trade_journal)} | adaptive delta: {int((adaptive_state or {}).get('score_delta', 0) or 0):+d} (negative = stricter)\n"
         f"Active trade: {state['active_trade']}\n"
         f"Supported symbols: {len(supported_symbols)}\n"
         f"Last signal: {state['last_signal']}\n"
@@ -910,10 +923,10 @@ def parse_amount(value):
 
 
 def handle_command(text):
-    global trade_journal, lesson_stats, adaptive_state
+    global trade_journal, lesson_stats, adaptive_state, strategy_loss_streak
     parts = text.strip().split()
     if not parts:
-        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /maxdd /maxconloss /cooldown /confidence /strict /activity /volatility /agreement /confirm /emagap /avoidotc /focus /notify /autotrade /signal /knowledge /learn /journal /forget /blacklist /clearblacklist /pause /resume"
+        return "Commands: /status /stats /stake /rate /maxtrades /maxlosses /maxdd /maxconloss /cooldown /confidence /strict /activity /volatility /agreement /confirm /emagap /avoidotc /focus /notify /autotrade /signal /knowledge /learn /strategies /playbook /journal /forget /blacklist /clearblacklist /pause /resume"
 
     command = parts[0].split("@", 1)[0].lower()
     args = parts[1:]
@@ -921,7 +934,7 @@ def handle_command(text):
     if command in {"/start", "/help"}:
         return (
             "Commands:\n"
-            "/status\n/stats\n/signal\n/focus\n/knowledge\n/learn\n/playbook\n/journal\n/forget [all]\n/blacklist\n/clearblacklist\n"
+            "/status\n/stats\n/signal\n/focus\n/knowledge\n/learn\n/strategies\n/playbook\n/journal\n/forget [all]\n/blacklist\n/clearblacklist\n"
             "/stake <ngn_amount>\n"
             "/rate <ngn_per_usd>\n"
             "/maxtrades <n>\n"
@@ -933,7 +946,7 @@ def handle_command(text):
             "/strict <quality 0-100>\n"
             "/activity <active|balanced|sniper>\n"
             "/volatility <percent>\n"
-            "/agreement <2-3>\n"
+            "/agreement <1-2>\n"
             "/confirm <1-3>\n"
             "/emagap <percent>\n"
             "/avoidotc <on|off>\n"
@@ -998,6 +1011,17 @@ def handle_command(text):
     if command == "/playbook":
         return playbook_summary()
 
+    if command == "/strategies":
+        lines = ["Strategy engine status (5m anchor + 1m confirmation + 15m bias):"]
+        for sname in ("trend_continuation", "pullback_resume", "breakout_momentum", "trend_momentum"):
+            w, l, wr = strategy_performance(sname)
+            cooling, why = strategy_cooling(sname)
+            status = f"COOLING ({why})" if cooling else "active"
+            lines.append(f"- {sname}: {w}W/{l}L ({100.0 * wr:.0f}%) [{status}]")
+        lines.append("Weak strategies auto-disable after 8+ trades below 32% win rate.")
+        lines.append("Confluence: 5m trend stack + RSI zone/slope + strong close + MACD + 15m trend + 1m confirm.")
+        return "\n".join(lines)
+
     if command == "/journal":
         try:
             limit = max(1, min(30, int(args[0]))) if args else 10
@@ -1009,7 +1033,8 @@ def handle_command(text):
         if args and args[0].lower() == "all":
             trade_journal = []
             lesson_stats = {}
-            adaptive_state = {"score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": ""}
+            adaptive_state = {"score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": "", "strategy_cooldowns": {}}
+            strategy_loss_streak.clear()
             symbol_stats.clear()
             pair_blacklist.clear()
             failure_memory.clear()
@@ -1017,7 +1042,8 @@ def handle_command(text):
             return "All learned stats, pair ratings, blacklist and failure memory cleared."
         trade_journal = []
         lesson_stats = {}
-        adaptive_state = {"score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": ""}
+        adaptive_state = {"score_delta": 0, "sample_size": 0, "win_rate": None, "updated_at": "", "strategy_cooldowns": {}}
+        strategy_loss_streak.clear()
         for st in symbol_stats.values():
             st["rating"] = 50
         save_knowledge()
@@ -1187,9 +1213,9 @@ def handle_command(text):
 
     if command == "/activity":
         presets = {
-            "active":   {"confidence": 76, "strict_quality_min": 70, "min_agreement": 2, "signal_confirmations_required": 1, "min_ema_gap_pct": 0.004, "min_payout_pct": 70},
-            "balanced": {"confidence": 82, "strict_quality_min": 80, "min_agreement": 2, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.008, "min_payout_pct": 75},
-            "sniper":   {"confidence": 88, "strict_quality_min": 88, "min_agreement": 2, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.010, "min_payout_pct": 80},
+            "active":   {"confidence": 78, "strict_quality_min": 72, "min_agreement": 2, "signal_confirmations_required": 1, "min_ema_gap_pct": 0.004, "min_payout_pct": 80},
+            "balanced": {"confidence": 84, "strict_quality_min": 82, "min_agreement": 2, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.008, "min_payout_pct": 80},
+            "sniper":   {"confidence": 88, "strict_quality_min": 88, "min_agreement": 2, "signal_confirmations_required": 2, "min_ema_gap_pct": 0.010, "min_payout_pct": 85},
         }
         name = (args[0].lower() if args else "active")
         if name not in presets:
@@ -1649,6 +1675,100 @@ def calculate_rsi(values, period=14):
     return 100.0 - (100.0 / (1.0 + gains / losses))
 
 
+def ema_series(values, period):
+    """Return the full EMA series (oldest first)."""
+    if not values or len(values) < period or period <= 0:
+        return []
+    alpha = 2.0 / (period + 1.0)
+    out = [float(values[0])]
+    for value in values[1:]:
+        out.append(alpha * float(value) + (1.0 - alpha) * out[-1])
+    return out
+
+
+def macd_histogram(closes):
+    """Return (macd, signal, histogram) for the last candle, or None."""
+    if len(closes) < 35:
+        return None
+    e12 = ema_series(closes, 12)
+    e26 = ema_series(closes, 26)
+    macd_line = [a - b for a, b in zip(e12, e26)]
+    signal_line = ema_series(macd_line, 9)
+    if not macd_line or not signal_line:
+        return None
+    return macd_line[-1], signal_line[-1], macd_line[-1] - signal_line[-1]
+
+
+def aggregate_candles(candles, base_interval, target_interval):
+    """Aggregate closed base candles into higher-timeframe OHLC buckets."""
+    if not candles or target_interval <= base_interval:
+        return list(candles or [])
+    buckets = {}
+    for c in candles:
+        try:
+            t = int(c.get("from", c.get("at", 0)))
+            o = float(c["open"]); cl = float(c["close"])
+            hi = float(c.get("max", c.get("high", max(o, cl))))
+            lo = float(c.get("min", c.get("low", min(o, cl))))
+        except (TypeError, ValueError, KeyError):
+            continue
+        if t <= 0:
+            continue
+        b = (t // target_interval) * target_interval
+        cur = buckets.get(b)
+        if cur is None:
+            buckets[b] = {"from": b, "at": b, "open": o, "close": cl, "max": hi, "min": lo}
+        else:
+            cur["close"] = cl
+            cur["max"] = max(cur["max"], hi)
+            cur["min"] = min(cur["min"], lo)
+    return [buckets[k] for k in sorted(buckets)]
+
+
+def higher_tf_bias(five_min_candles):
+    """15m trend bias built from 5m candles. Returns 'call', 'put' or None."""
+    try:
+        now = time.time()
+        base = closed_candles(five_min_candles, 300)
+        m15 = [c for c in aggregate_candles(base, 300, 900) if c["from"] + 900 <= now]
+        if len(m15) < 20:
+            return None
+        closes = [float(c["close"]) for c in m15]
+        fast = ema(closes, 8)
+        slow = ema(closes, 21)
+        if fast is None or slow is None:
+            return None
+        gap = abs(fast - slow) / max(abs(closes[-1]), 1e-12) * 100.0
+        if gap < 0.004:
+            return None
+        return "call" if fast > slow else "put"
+    except Exception:
+        return None
+
+
+def strategy_performance(strategy):
+    """Return (wins, losses, win_rate) learned for a strategy name."""
+    entry = lesson_stats.get(f"strategy:{strategy}", {}) if isinstance(lesson_stats, dict) else {}
+    wins = int(entry.get("wins", 0) or 0)
+    losses = int(entry.get("losses", 0) or 0)
+    total = wins + losses
+    return wins, losses, (wins / total if total else 0.0)
+
+
+def strategy_cooling(strategy):
+    """Auto-disable a strategy that keeps losing (recent streak or long-term win rate)."""
+    cooldowns = (adaptive_state or {}).get("strategy_cooldowns", {}) if isinstance(adaptive_state, dict) else {}
+    until = float(cooldowns.get(strategy, 0) or 0) if isinstance(cooldowns, dict) else 0.0
+    if until > time.time():
+        mins = max(1, int((until - time.time()) / 60))
+        return True, f"strategy {strategy} cooling after consecutive losses (~{mins}m left)"
+    wins, losses, wr = strategy_performance(strategy)
+    total = wins + losses
+    if total >= 8 and wr < 0.32:
+        return True, f"strategy {strategy} cooling down ({wins}W/{losses}L)"
+    return False, ""
+
+
 def closed_candles(candles, interval):
     now = time.time()
     result = []
@@ -1721,9 +1841,11 @@ def is_unstable_market(opens, closes, highs, lows, strict_chop=True):
     return False, ""
 
 
-def score_candles(candles, interval, higher_direction=None, strict_entry=True):
+def score_candles(candles, interval, higher_direction=None, strict_entry=True, strong_mode=False):
     """Score a timeframe. strict_entry applies the full entry vetoes to the 5m anchor;
-    lower timeframes only confirm trend direction (no chop veto on 1m)."""
+    lower timeframes only confirm trend direction (no chop veto on 1m).
+    strong_mode is a fallback anchor for powerful trends (EMA stack + MACD + wider RSI)
+    used only when the pristine momentum-zone setup is unavailable."""
     candles = closed_candles(candles, interval)
     if len(candles) < 30:
         return None
@@ -1770,14 +1892,51 @@ def score_candles(candles, interval, higher_direction=None, strict_entry=True):
     recent = list(zip(opens[-4:], closes[-4:]))
     support = sum(1 for o, c in recent if (c >= o if direction == "call" else c <= o))
 
+    # Smarter confluence features (trend stack, MACD, RSI slope, close location).
+    ema50 = ema(closes[-60:], 50) if len(closes) >= 50 else None
+    if ema50 is not None:
+        trend_stack = (fast > slow > ema50) if direction == "call" else (fast < slow < ema50)
+    else:
+        trend_stack = None
+    macd_hist = None
+    try:
+        m = macd_histogram(closes)
+        if m:
+            macd_hist = m[2]
+    except Exception:
+        macd_hist = None
+    macd_aligned = None if macd_hist is None else ((macd_hist > 0) if direction == "call" else (macd_hist < 0))
+    rsi_prev = calculate_rsi(closes[:-2], 14)
+    rsi_slope = None if rsi_prev is None else (current_rsi - rsi_prev)
+    close_location = ((closes[-1] - lows[-1]) / candle_range) if direction == "call" else ((highs[-1] - closes[-1]) / candle_range)
+
     if strict_entry:
-        # RSI momentum gate (strict, 5m anchor)
-        if direction == "call" and 52 <= current_rsi <= 68:
-            score += 15
-        elif direction == "put" and 32 <= current_rsi <= 48:
-            score += 15
+        # RSI momentum gate (strict, 5m anchor). strong_mode widens the zone but
+        # demands trend-stack + MACD confluence.
+        if strong_mode:
+            if trend_stack is not True and macd_aligned is not True:
+                return None
+            if direction == "call" and 50 <= current_rsi <= 80:
+                score += 12
+            elif direction == "put" and 20 <= current_rsi <= 50:
+                score += 12
+            else:
+                return None
+            min_body = max(0.25, MIN_BODY_TO_RANGE_PCT * 0.9)
+            min_loc = 0.50
+            slope_veto = 2.0
+            ext_mult = 2.6
         else:
-            return None  # RSI not in a clean momentum zone
+            if direction == "call" and 50 <= current_rsi <= 72:
+                score += 15
+            elif direction == "put" and 28 <= current_rsi <= 50:
+                score += 15
+            else:
+                return None  # RSI not in a clean momentum zone
+            min_body = MIN_BODY_TO_RANGE_PCT
+            min_loc = 0.35
+            slope_veto = 4.0
+            ext_mult = 2.8
 
         candle_matches = (
             (direction == "call" and closes[-1] > opens[-1])
@@ -1785,9 +1944,27 @@ def score_candles(candles, interval, higher_direction=None, strict_entry=True):
         )
         if not candle_matches:
             return None
-        if body_strength < MIN_BODY_TO_RANGE_PCT:
+        if body_strength < min_body:
             return None
         score += int(15 * min(body_strength, 1.0))
+
+        # Smart confluence vetoes: close must be in the strong half of the candle,
+        # and RSI momentum must not be strongly fading against the trend.
+        if close_location < min_loc:
+            return None
+        if rsi_slope is not None:
+            if direction == "call" and rsi_slope < -slope_veto:
+                return None
+            if direction == "put" and rsi_slope > slope_veto:
+                return None
+            if (direction == "call" and rsi_slope > 0) or (direction == "put" and rsi_slope < 0):
+                score += 3
+        if trend_stack is True:
+            score += 5
+        if macd_aligned is True:
+            score += 4
+        if close_location >= 0.65:
+            score += 3
 
         # "Invert sales / pressure" gate: recent candles must support direction.
         if support < MIN_DIRECTIONAL_CANDLES:
@@ -1812,7 +1989,7 @@ def score_candles(candles, interval, higher_direction=None, strict_entry=True):
         # Don't enter after an overextended move (late ape-in protection).
         last_move_pct = abs(closes[-1] - opens[-1]) / max(abs(closes[-1]), 1e-12) * 100.0
         avg_body_pct = (sum(abs(c - o) for o, c in zip(opens[-10:], closes[-10:])) / 10) / max(abs(closes[-1]), 1e-12) * 100.0
-        if avg_body_pct > 0 and last_move_pct > avg_body_pct * 2.8:
+        if avg_body_pct > 0 and last_move_pct > avg_body_pct * ext_mult:
             return {"unstable": True, "reason": "overextended candle (late entry risk)"}
     else:
         # 1m confirmation: EMA trend + RSI leaning the right way + price above/below EMA.
@@ -1832,13 +2009,18 @@ def score_candles(candles, interval, higher_direction=None, strict_entry=True):
 
     return {
         "direction": direction,
-        "score": max(0, min(100, score)),
+        "score": max(0, min(90 if strong_mode else 100, score)),
         "interval": interval,
         "candle_start": int(candles[-1].get("from", candles[-1].get("at", 0))),
         "rsi": round(current_rsi, 1),
         "ema_gap_pct": round(ema_gap_pct, 4),
         "support_candles": support,
         "body_strength": round(body_strength, 3),
+        "trend_stack": trend_stack,
+        "macd_aligned": macd_aligned,
+        "rsi_slope": round(rsi_slope, 2) if rsi_slope is not None else None,
+        "close_location": round(close_location, 3),
+        "strategy_hint": "trend_momentum" if strong_mode else None,
     }
 
 # ---------- Market scan and trading ----------
@@ -2082,6 +2264,54 @@ def compute_quality_score(symbol, signal):
         q += 4 if payout >= 90 else (2 if payout >= 80 else (-4 if payout < 75 else 0))
     rating = int(symbol_stats.get(symbol, {}).get("rating", 50))
     q -= max(0, 50 - rating) * 0.15
+
+    # Smarter confluence adjustments (strategy, trend stack, MACD, RSI slope, 15m bias).
+    strategy = signal.get("strategy", "trend_continuation")
+    q += {"breakout_momentum": 3.0, "pullback_resume": 3.0, "trend_momentum": 2.0}.get(strategy, 1.0)
+    if signal.get("trend_stack") is True:
+        q += 3.0
+    elif signal.get("trend_stack") is False:
+        q -= 2.0
+    if signal.get("macd_aligned") is True:
+        q += 3.0
+    elif signal.get("macd_aligned") is False:
+        q -= 3.0
+    slope = signal.get("rsi_slope")
+    if slope is not None:
+        try:
+            slope = float(slope)
+            if (signal.get("direction") == "call" and slope > 0) or (signal.get("direction") == "put" and slope < 0):
+                q += 2.0
+            elif abs(slope) > 3:
+                q -= 2.0
+        except (TypeError, ValueError):
+            pass
+    if signal.get("htf_bias") and signal.get("htf_bias") != "none":
+        q += 3.0
+    loc = signal.get("close_location")
+    if loc is not None:
+        try:
+            if float(loc) >= 0.60:
+                q += 2.0
+        except (TypeError, ValueError):
+            pass
+
+    # Learned edge: penalize conditions that historically lose; reward those that win.
+    if ADAPTIVE_LEARNING:
+        for bname, bval in (
+            ("strategy", strategy),
+            ("direction", str(signal.get("direction", "?")).upper()),
+        ):
+            stat = lesson_stats.get(f"{bname}:{bval}", {}) if isinstance(lesson_stats, dict) else {}
+            w = int(stat.get("wins", 0) or 0)
+            l = int(stat.get("losses", 0) or 0)
+            n = w + l
+            if n >= 4:
+                wr = w / n
+                if wr < 0.35:
+                    q -= 4.0
+                elif wr >= 0.65:
+                    q += 2.0
     return round(max(0.0, min(100.0, q)), 1)
 
 
@@ -2091,18 +2321,26 @@ def gate_signal_quality(symbol, signal):
         min_agreement = int(state["min_agreement"])
         min_score = int(state["confidence"])
         strict_quality_min = int(state["strict_quality_min"])
+        consecutive_losses = int(state.get("consecutive_losses", 0) or 0)
+        losses_today = int(state.get("losses_today", 0) or 0)
     delta = 0
     if ADAPTIVE_LEARNING and int((adaptive_state or {}).get("sample_size", 0) or 0) >= ADAPTIVE_MIN_SAMPLES:
         delta = int((adaptive_state or {}).get("score_delta", 0) or 0)
-    hard_floor = max(70, min_score + delta)
+    # delta<0 means recent results are poor -> raise the bar (stricter), never loosen it.
+    hard_floor = max(70, min(99, min_score - delta))
+    # Post-loss brake: after a loss demand more conviction; after multiple daily losses, more still.
+    if consecutive_losses >= 1:
+        hard_floor = min(99, hard_floor + 4)
+    if losses_today >= 2:
+        hard_floor = min(99, hard_floor + 2)
     if not signal:
         return False, "no signal"
     if signal.get("agreement", 0) < min_agreement:
         return False, f"weak agreement {signal.get('agreement',0)}/{min_agreement}"
     if signal.get("score", 0) < hard_floor:
         return False, f"score {signal.get('score',0)} < {hard_floor}"
-    # Confirmation gate (anti-late/anti-noise)
-    ok, count, required = confirm_signal(symbol, signal)
+    # Confirmation gate (anti-late/anti-noise); after a loss require 2-candle confirmation.
+    ok, count, required = confirm_signal(symbol, signal, required_override=(2 if consecutive_losses >= 1 else None))
     if not ok:
         return False, f"waiting confirmation {count}/{required}"
     quality = compute_quality_score(symbol, signal)
@@ -2115,6 +2353,9 @@ def make_signal(symbol):
     candle_sets = {interval: get_candles(symbol, interval) for interval in TIMEFRAMES}
 
     five_min = score_candles(candle_sets[300], 300, strict_entry=True)
+    if five_min is None:
+        # Fallback anchor for powerful trending moves when the pristine RSI zone is unavailable.
+        five_min = score_candles(candle_sets[300], 300, strict_entry=True, strong_mode=True)
     one_min = score_candles(candle_sets[60], 60, higher_direction=(five_min or {}).get("direction"), strict_entry=False)
 
     chart_ok, chart_reason = gate_scan_chart(symbol, five_min, one_min)
@@ -2146,13 +2387,65 @@ def make_signal(symbol):
     candidates.sort(key=lambda x: (x["agreement"], x["score"]), reverse=True)
     best = candidates[0]
     best["chart_reason"] = chart_reason
+
+    # Higher-timeframe (15m built from 5m candles) trend filter.
+    bias = higher_tf_bias(candle_sets[300])
+    best["htf_bias"] = bias or "none"
+    if bias and bias != anchor_dir:
+        signal_confirmation_cache.pop(symbol, None)
+        return {"_reject": f"15m trend opposes 5m {anchor_dir}"}
+    if bias == anchor_dir:
+        best["score"] = min(100, best["score"] + 4)
+
+    # Classify the setup using 1m structure (smarter strategy selection).
+    strategy = "trend_continuation"
+    try:
+        c1 = closed_candles(candle_sets[60], 60)
+        if len(c1) >= 25:
+            cl1 = [float(c["close"]) for c in c1]
+            hi1 = [float(c.get("max", c.get("high"))) for c in c1]
+            lo1 = [float(c.get("min", c.get("low"))) for c in c1]
+            op1 = [float(c["open"]) for c in c1]
+            e8 = ema(cl1, 8)
+            e21 = ema(cl1, 21)
+            latest = c1[-1]
+            body = abs(cl1[-1] - op1[-1]) / max(hi1[-1] - lo1[-1], 1e-12)
+            rsi1 = calculate_rsi(cl1, 14)
+            if anchor_dir == "call":
+                if e21 is not None and min(lo1[-3:]) <= e21 * 1.0025 and cl1[-1] > e21 and cl1[-1] > op1[-1] and (rsi1 is None or 40 <= rsi1 <= 64):
+                    strategy = "pullback_resume"
+                elif len(c1) >= 22 and cl1[-1] > max(hi1[-21:-1]) and body >= 0.50:
+                    strategy = "breakout_momentum"
+            else:
+                if e21 is not None and max(hi1[-3:]) >= e21 * 0.9975 and cl1[-1] < e21 and cl1[-1] < op1[-1] and (rsi1 is None or 36 <= rsi1 <= 60):
+                    strategy = "pullback_resume"
+                elif len(c1) >= 22 and cl1[-1] < min(lo1[-21:-1]) and body >= 0.50:
+                    strategy = "breakout_momentum"
+    except Exception:
+        strategy = "trend_continuation"
+    if best.get("strategy_hint") == "trend_momentum":
+        strategy = "trend_momentum"
+    if strategy == "breakout_momentum":
+        best["score"] = min(100, best["score"] + 4)
+    elif strategy == "pullback_resume":
+        best["score"] = min(100, best["score"] + 3)
+    elif strategy == "trend_momentum":
+        best["score"] = min(92, best["score"])
+    best["strategy"] = strategy
+
+    cooling, why = strategy_cooling(strategy)
+    if cooling:
+        signal_confirmation_cache.pop(symbol, None)
+        return {"_reject": why}
     return best
 
 
-def confirm_signal(symbol, signal):
+def confirm_signal(symbol, signal, required_override=None):
     """Require same direction on consecutive scans/candles before placing a trade."""
     with state_lock:
         required = int(state["signal_confirmations_required"])
+    if required_override is not None:
+        required = max(required, int(required_override))
     if required <= 1 or not signal:
         return True, required, required
 
@@ -2200,7 +2493,7 @@ def evaluate_pair(symbol):
 
         ok, why = gate_signal_quality(symbol, signal)
         reason = (
-            f"{signal['direction'].upper()} score={signal['score']} "
+            f"{signal['direction'].upper()} [{signal.get('strategy','trend_continuation')}] score={signal['score']} "
             f"agree={signal.get('agreement',0)}/2 rsi={signal.get('rsi')} gap={signal.get('ema_gap_pct')}"
         )
         payout = PAIR_PAYOUTS.get(symbol)
@@ -2464,7 +2757,11 @@ def place_trade(symbol, signal):
     with state_lock:
         stake_ngn = state["stake_ngn"]
 
-    expiry_minutes = max(1, int(signal["interval"]) // 60)
+    # Align expiry with the setup: fast 1m structures trade a 2m expiry; trend setups use their anchor.
+    if signal.get("strategy") in ("pullback_resume", "breakout_momentum"):
+        expiry_minutes = 2
+    else:
+        expiry_minutes = max(1, int(signal["interval"]) // 60)
     if expiry_minutes not in (1, 2, 5):
         with state_lock:
             state["active_trade"] = False
@@ -2481,6 +2778,7 @@ def place_trade(symbol, signal):
     payout_txt = f", payout={payout:.0f}%" if payout is not None else ""
     message = (
         f"Signal PASS (all gates): {symbol} {signal['direction'].upper()} "
+        f"strategy={signal.get('strategy','trend_continuation')} "
         f"score={signal['score']}/100, agreement={signal.get('agreement', 0)}/2, "
         f"analysis={signal['interval']}s, expiry={expiry_minutes}m, RSI={signal['rsi']}{payout_txt}\n"
         f"Stake: NGN {stake_ngn:,.2f} -> {broker_amount:,.2f} {broker_currency} | {broker_label()}"
@@ -2650,6 +2948,10 @@ def place_trade(symbol, signal):
                 "minimum amount",
                 "payout",
                 "reopen",
+                "duration",
+                "expiration",
+                "expiry",
+                "timeframe",
             )
         )
         if benign:
@@ -2798,6 +3100,7 @@ def scanner_loop():
 
                         message = (
                             f"{symbol} {signal['direction'].upper()} "
+                            f"strategy={signal.get('strategy','trend_continuation')} "
                             f"score={signal['score']}/100 "
                             f"agree={signal.get('agreement',0)}/2 "
                             f"timeframe={signal['interval']}s"
@@ -2867,4 +3170,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
