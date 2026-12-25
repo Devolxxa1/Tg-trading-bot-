@@ -159,52 +159,64 @@ def active_default(strict_value, demo_value, active_value):
 
 DEFAULT_STAKE_NGN = env_float("STAKE_NGN", env_float("STAKE", 16000.0))
 DEFAULT_NGN_PER_USD = env_float("NGN_PER_USD", 1600.0)
-DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", active_default(92, 86, 78))))
-DEFAULT_MIN_AGREEMENT = max(1, min(2, env_int("MIN_AGREEMENT", active_default(3, 2, 2))))
-MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", active_default(2, 12, 25)))
-MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", active_default(1, 4, 6)))
-LOSS_COOLDOWN_MINUTES = max(0, env_int("LOSS_COOLDOWN_MINUTES", active_default(60, 5, 3)))
+# Safer, stricter defaults: stop bleeding on 1m noise, flat chop, and single-tick entries.
+DEFAULT_CONFIDENCE = max(0, min(100, env_int("MIN_CONFIDENCE", active_default(92, 86, 84))))
+DEFAULT_MIN_AGREEMENT = max(1, min(2, env_int("MIN_AGREEMENT", 2)))
+MAX_TRADES_DAY = max(1, env_int("MAX_TRADES_DAY", active_default(2, 10, 12)))
+MAX_LOSSES_DAY = max(1, env_int("MAX_LOSSES_DAY", active_default(1, 3, 3)))
+LOSS_COOLDOWN_MINUTES = max(0, env_int("LOSS_COOLDOWN_MINUTES", active_default(60, 15, 15)))
 SCAN_SECONDS = max(3, env_int("SCAN_SECONDS", 5 if ACTIVE_MODE else 10))
 CONNECT_RETRY_SECONDS = max(10, env_int("CONNECT_RETRY_SECONDS", 30))
 PORT = env_int("PORT", 10000)
 
 # Pocket Option supported candle periods; 5m trend anchor + 1m confirmation.
+# Increase candle count so 15m higher-timeframe bias actually has enough bars!
 TIMEFRAMES = (60, 300)
-CANDLE_COUNT = 80
+CANDLE_COUNT = max(100, env_int("CANDLE_COUNT", 120))
 MARKET_REFRESH_SECONDS = 300
 LOSS_BLACKLIST_DAYS = max(1, env_int("LOSS_BLACKLIST_DAYS", 7))
 REPEAT_LOSS_BLACKLIST_DAYS = max(7, env_int("REPEAT_LOSS_BLACKLIST_DAYS", 30))
 NOT_FOUND_BLACKLIST_HOURS = max(1, env_int("NOT_FOUND_BLACKLIST_HOURS", 24))
 MAX_CONSECUTIVE_FAILURES = max(1, env_int("MAX_CONSECUTIVE_FAILURES", 3))
-MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", _env_default("MAX_VOLATILITY_PCT", 0.08, 0.35))
+MAX_VOLATILITY_PCT = env_float("MAX_VOLATILITY_PCT", _env_default("MAX_VOLATILITY_PCT", 0.08, 0.18))
 MAX_LAST_CANDLE_SPIKE = env_float("MAX_LAST_CANDLE_SPIKE", 1.5)
-MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", active_default(4, 6, 8)))  # direction flips in recent candles
+MAX_CHOP_FLIPS = max(1, env_int("MAX_CHOP_FLIPS", active_default(4, 5, 5)))  # direction flips in recent candles
 FOCUS_PAIRS_MAX = max(1, env_int("FOCUS_PAIRS_MAX", 1))
-FOCUS_REFRESH_MIN_SECONDS = max(30, env_int("FOCUS_REFRESH_MIN_SECONDS", 60 if ACTIVE_MODE else 300))
-FOCUS_REFRESH_MAX_SECONDS = max(FOCUS_REFRESH_MIN_SECONDS, env_int("FOCUS_REFRESH_MAX_SECONDS", 180 if ACTIVE_MODE else 600))
+FOCUS_REFRESH_MIN_SECONDS = max(30, env_int("FOCUS_REFRESH_MIN_SECONDS", 120 if ACTIVE_MODE else 300))
+FOCUS_REFRESH_MAX_SECONDS = max(FOCUS_REFRESH_MIN_SECONDS, env_int("FOCUS_REFRESH_MAX_SECONDS", 240 if ACTIVE_MODE else 600))
 DISCOVERY_BATCH_SIZE = max(FOCUS_PAIRS_MAX, env_int("DISCOVERY_BATCH_SIZE", 12 if ACTIVE_MODE else 12))
 MAX_PAIR_MISSES = max(1, env_int("MAX_PAIR_MISSES", 2 if ACTIVE_MODE else 2))
 DEFAULT_TG_VERBOSE = env_bool("TG_VERBOSE", False)
 KNOWLEDGE_FILE = os.getenv("KNOWLEDGE_FILE", "bot_knowledge.json")
 
-# Stricter/smarter risk controls (demo-friendly defaults only for Pocket Option DEMO unless overridden)
-MAX_DAILY_DRAWDOWN = env_float("MAX_DAILY_DRAWDOWN", DEFAULT_STAKE_NGN)  # account currency units
-MAX_CONSECUTIVE_LOSSES = max(1, env_int("MAX_CONSECUTIVE_LOSSES", _env_default("MAX_CONSECUTIVE_LOSSES", 1, 3)))
-SIGNAL_CONFIRMATIONS_REQUIRED = max(1, env_int("SIGNAL_CONFIRMATIONS", active_default(2, 2, 1)))
-MIN_EMA_GAP_PCT = max(0.0, env_float("MIN_EMA_GAP_PCT", active_default(0.012, 0.010, 0.004)))  # minimum EMA8/EMA21 separation
+# Stricter/smarter risk controls: daily drawdown is in ACCOUNT currency (USD on Pocket Option!).
+_default_stake_account = (
+    round(DEFAULT_STAKE_NGN / max(DEFAULT_NGN_PER_USD, 1.0), 2)
+    if BROKER == "POCKET_OPTION"
+    else DEFAULT_STAKE_NGN
+)
+MAX_DAILY_DRAWDOWN = env_float("MAX_DAILY_DRAWDOWN", round(_default_stake_account * 2.0, 2))
+MAX_CONSECUTIVE_LOSSES = max(1, env_int("MAX_CONSECUTIVE_LOSSES", _env_default("MAX_CONSECUTIVE_LOSSES", 1, 2)))
+SIGNAL_CONFIRMATIONS_REQUIRED = max(1, env_int("SIGNAL_CONFIRMATIONS", active_default(2, 2, 2)))
+MIN_EMA_GAP_PCT = max(0.0, env_float("MIN_EMA_GAP_PCT", active_default(0.012, 0.010, 0.008)))  # minimum EMA8/EMA21 separation
 AVOID_OTC = env_bool("AVOID_OTC", False)
+OTC_EXTRA_QUALITY = max(0, env_int("OTC_EXTRA_QUALITY", 4))
+OTC_MIN_PAYOUT_PCT = max(0, env_int("OTC_MIN_PAYOUT_PCT", 85))
+ENTRY_WINDOW_SECONDS = max(0, min(60, env_int("ENTRY_WINDOW_SECONDS", 20)))  # 0 = disabled; else enter in first N sec of bar
+MAX_CANDLE_STALENESS_MULT = max(1.5, env_float("MAX_CANDLE_STALENESS_MULT", 2.5))
+ALLOW_STRONG_MODE = env_bool("ALLOW_STRONG_MODE", False)  # disabled: avoids buying RSI 72-80 extremes
 MAX_PAIR_LOSSES_BEFORE_BLOCK = max(1, env_int("MAX_PAIR_LOSSES_BEFORE_BLOCK", 2))
 DEMO_LOSS_COOLDOWN_HOURS = max(0.25, env_float("DEMO_LOSS_COOLDOWN_HOURS", 2.0))
 ADAPTIVE_LEARNING = env_bool("ADAPTIVE_LEARNING", DEMO_FRIENDLY)
 ADAPTIVE_MIN_SAMPLES = max(4, env_int("ADAPTIVE_MIN_SAMPLES", 6))
 
 # Multi-gate "all checks must pass" filters (stricter / higher quality)
-MIN_PAYOUT_PCT = max(0, env_int("MIN_PAYOUT_PCT", active_default(80, 80, 80)))  # skip low-payout trades when payout is known
-MIN_DIRECTIONAL_CANDLES = max(1, min(5, env_int("MIN_DIRECTIONAL_CANDLES", 2 if ACTIVE_MODE else 3)))  # recent pressure
-MIN_BODY_TO_RANGE_PCT = max(0.0, min(1.0, env_float("MIN_BODY_TO_RANGE_PCT", 0.22 if ACTIVE_MODE else 0.30)))
-MAX_OPPOSITE_WICK_RATIO = max(0.5, env_float("MAX_OPPOSITE_WICK_RATIO", 1.25 if ACTIVE_MODE else 1.1))
-MIN_SIGNAL_SCORE = max(0, min(100, env_int("MIN_SIGNAL_SCORE", active_default(90, 82, 70))))  # hard floor independent of /confidence
-DEFAULT_STRICT_QUALITY = max(0, min(100, env_int("STRICT_QUALITY_MIN", active_default(88, 84, 72))))
+MIN_PAYOUT_PCT = max(0, env_int("MIN_PAYOUT_PCT", active_default(82, 82, 82)))  # skip low-payout trades (need ~55%+ WR at 82%)
+MIN_DIRECTIONAL_CANDLES = max(1, min(5, env_int("MIN_DIRECTIONAL_CANDLES", 3)))  # recent pressure
+MIN_BODY_TO_RANGE_PCT = max(0.0, min(1.0, env_float("MIN_BODY_TO_RANGE_PCT", 0.30)))
+MAX_OPPOSITE_WICK_RATIO = max(0.5, env_float("MAX_OPPOSITE_WICK_RATIO", 1.0))
+MIN_SIGNAL_SCORE = max(0, min(100, env_int("MIN_SIGNAL_SCORE", active_default(90, 84, 80))))  # hard floor independent of /confidence
+DEFAULT_STRICT_QUALITY = max(0, min(100, env_int("STRICT_QUALITY_MIN", active_default(88, 84, 82))))
 PAIR_PAYOUTS = {}  # symbol -> payout percent (best-effort, runtime)
 
 STRATEGY_PLAYBOOK = [
@@ -1654,45 +1666,55 @@ def start_connection_attempt():
 # ---------- Strategy ----------
 
 def ema(values, period):
-    if len(values) < period:
+    """SMA-seeded EMA (eliminates short-window seeding crossover bias)."""
+    if len(values) < period or period <= 0:
         return None
     alpha = 2.0 / (period + 1.0)
-    result = values[0]
-    for value in values[1:]:
+    result = sum(values[:period]) / period
+    for value in values[period:]:
         result = alpha * value + (1.0 - alpha) * result
     return result
 
 
 def calculate_rsi(values, period=14):
+    """Wilder's smoothed RSI (standard formula, far less noisy than SMA RSI)."""
     if len(values) < period + 1:
         return None
     changes = [values[i] - values[i - 1] for i in range(1, len(values))]
-    recent = changes[-period:]
-    gains = sum(max(x, 0.0) for x in recent) / period
-    losses = sum(max(-x, 0.0) for x in recent) / period
-    if losses == 0:
+    avg_gain = sum(max(x, 0.0) for x in changes[:period]) / period
+    avg_loss = sum(max(-x, 0.0) for x in changes[:period]) / period
+    for ch in changes[period:]:
+        gain = max(ch, 0.0)
+        loss = max(-ch, 0.0)
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+    if avg_loss == 0:
         return 100.0
-    return 100.0 - (100.0 / (1.0 + gains / losses))
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
 
 
 def ema_series(values, period):
-    """Return the full EMA series (oldest first)."""
+    """Return SMA-seeded EMA series aligned to values[period-1:]."""
     if not values or len(values) < period or period <= 0:
         return []
     alpha = 2.0 / (period + 1.0)
-    out = [float(values[0])]
-    for value in values[1:]:
+    seed = sum(float(v) for v in values[:period]) / period
+    out = [seed]
+    for value in values[period:]:
         out.append(alpha * float(value) + (1.0 - alpha) * out[-1])
     return out
 
 
 def macd_histogram(closes):
-    """Return (macd, signal, histogram) for the last candle, or None."""
+    """Return (macd, signal, histogram) using properly aligned EMA12 & EMA26."""
     if len(closes) < 35:
         return None
     e12 = ema_series(closes, 12)
     e26 = ema_series(closes, 26)
-    macd_line = [a - b for a, b in zip(e12, e26)]
+    # Align tail lengths: e12 has len-11 items, e26 has len-25 items.
+    offset = len(e12) - len(e26)
+    macd_line = [a - b for a, b in zip(e12[offset:], e26)]
     signal_line = ema_series(macd_line, 9)
     if not macd_line or not signal_line:
         return None
@@ -1862,8 +1884,13 @@ def score_candles(candles, interval, higher_direction=None, strict_entry=True, s
     if unstable:
         return {"unstable": True, "reason": reason}
 
-    fast = ema(closes[-40:], 8)
-    slow = ema(closes[-60:], 21)
+    # Reject stale candle feeds (e.g. cached/frozen history)
+    last_ts = int(candles[-1].get("from", candles[-1].get("at", 0)))
+    if last_ts > 0 and (time.time() - (last_ts + interval)) > interval * MAX_CANDLE_STALENESS_MULT:
+        return {"unstable": True, "reason": "stale candle feed"}
+
+    fast = ema(closes, 8)
+    slow = ema(closes, 21)
     current_rsi = calculate_rsi(closes, 14)
     if fast is None or slow is None or current_rsi is None:
         return None
@@ -1927,12 +1954,12 @@ def score_candles(candles, interval, higher_direction=None, strict_entry=True, s
             slope_veto = 2.0
             ext_mult = 2.6
         else:
-            if direction == "call" and 50 <= current_rsi <= 72:
+            if direction == "call" and 50 <= current_rsi <= 68:
                 score += 15
-            elif direction == "put" and 28 <= current_rsi <= 50:
+            elif direction == "put" and 32 <= current_rsi <= 50:
                 score += 15
             else:
-                return None  # RSI not in a clean momentum zone
+                return None  # RSI overbought/oversold or weak momentum
             min_body = MIN_BODY_TO_RANGE_PCT
             min_loc = 0.35
             slope_veto = 4.0
@@ -2228,21 +2255,24 @@ def gate_market_safety(symbol):
         return False, f"pair rating too low ({rating}/100)"
     with state_lock:
         min_payout = int(state.get("min_payout_pct", MIN_PAYOUT_PCT))
+    is_otc = "OTC" in symbol.upper()
+    if is_otc:
+        min_payout = max(min_payout, OTC_MIN_PAYOUT_PCT)
     payout = PAIR_PAYOUTS.get(symbol)
     if payout is not None and payout < min_payout:
-        return False, f"low payout {payout:.0f}% < {min_payout}%"
+        return False, f"low payout {payout:.0f}% < {min_payout}%" + (" (OTC stricter)" if is_otc else "")
     return True, "market ok"
 
 
 def compute_quality_score(symbol, signal):
     """Composite strictness score (0-100) from all signal quality factors.
 
-    One strict bar built from multiple factors: strong features can compensate
-    for a marginal one, while weak setups still fail the quality threshold.
+    Caps bonus inflation so mediocre setups cannot leapfrog the strict floor.
     """
     if not signal:
         return 0.0
-    q = float(signal.get("score", 0) or 0)
+    base = float(signal.get("score", 0) or 0)
+    q = base
     agree = int(signal.get("agreement", 0) or 0)
     q += (agree - 2) * 4
     q += min(4, max(-4, int(signal.get("support_candles", 0) or 0) - 3))
@@ -2312,6 +2342,8 @@ def compute_quality_score(symbol, signal):
                     q -= 4.0
                 elif wr >= 0.65:
                     q += 2.0
+    # Prevent bonus stacking from inflating a weak base score into a passing setup.
+    q = min(q, base + 8.0)
     return round(max(0.0, min(100.0, q)), 1)
 
 
@@ -2344,17 +2376,26 @@ def gate_signal_quality(symbol, signal):
     if not ok:
         return False, f"waiting confirmation {count}/{required}"
     quality = compute_quality_score(symbol, signal)
-    if quality < strict_quality_min:
-        return False, f"quality {quality:.1f} < {strict_quality_min}"
+    required_quality = strict_quality_min + (OTC_EXTRA_QUALITY if "OTC" in symbol.upper() else 0)
+    if quality < required_quality:
+        return False, f"quality {quality:.1f} < {required_quality}" + (" (OTC)" if "OTC" in symbol.upper() else "")
     return True, f"signal ok (quality {quality:.1f})"
+
+
+def in_entry_window(now_ts=None):
+    """True when within the first ENTRY_WINDOW_SECONDS of a new 1m candle."""
+    if ENTRY_WINDOW_SECONDS <= 0 or ENTRY_WINDOW_SECONDS >= 60:
+        return True
+    ts = time.time() if now_ts is None else now_ts
+    return (ts % 60.0) <= ENTRY_WINDOW_SECONDS
 
 
 def make_signal(symbol):
     candle_sets = {interval: get_candles(symbol, interval) for interval in TIMEFRAMES}
 
     five_min = score_candles(candle_sets[300], 300, strict_entry=True)
-    if five_min is None:
-        # Fallback anchor for powerful trending moves when the pristine RSI zone is unavailable.
+    if five_min is None and ALLOW_STRONG_MODE:
+        # Optional fallback anchor (disabled by default to avoid buying RSI extremes).
         five_min = score_candles(candle_sets[300], 300, strict_entry=True, strong_mode=True)
     one_min = score_candles(candle_sets[60], 60, higher_direction=(five_min or {}).get("direction"), strict_entry=False)
 
@@ -2363,29 +2404,19 @@ def make_signal(symbol):
         signal_confirmation_cache.pop(symbol, None)
         return {"_reject": chart_reason}
 
-    # Require 5m trend direction and 1m alignment.
+    # Always anchor the signal on 5m (interval=300) so noisy 1m can't hijack expiry to 60s!
     anchor_dir = five_min["direction"]
-    candidates = []
-    for result in (one_min, five_min):
-        if not result or result.get("unstable"):
-            continue
-        if result["direction"] != anchor_dir:
-            continue
-        agrees = sum(
-            1 for r in (one_min, five_min)
-            if r and not r.get("unstable") and r["direction"] == anchor_dir
-        )
-        adjusted = dict(result)
-        adjusted["agreement"] = agrees
-        adjusted["score"] = min(100, result["score"] + (agrees - 1) * 5)
-        candidates.append(adjusted)
-
-    if not candidates:
+    agrees = sum(
+        1 for r in (one_min, five_min)
+        if r and not r.get("unstable") and r["direction"] == anchor_dir
+    )
+    if agrees < 2:
         signal_confirmation_cache.pop(symbol, None)
-        return {"_reject": f"lower timeframes disagree with 5m {anchor_dir}"}
+        return {"_reject": f"1m disagrees with 5m {anchor_dir}"}
 
-    candidates.sort(key=lambda x: (x["agreement"], x["score"]), reverse=True)
-    best = candidates[0]
+    best = dict(five_min)
+    best["agreement"] = agrees
+    best["score"] = min(100, int(five_min["score"]) + 5)
     best["chart_reason"] = chart_reason
 
     # Higher-timeframe (15m built from 5m candles) trend filter.
@@ -2410,16 +2441,18 @@ def make_signal(symbol):
             e21 = ema(cl1, 21)
             latest = c1[-1]
             body = abs(cl1[-1] - op1[-1]) / max(hi1[-1] - lo1[-1], 1e-12)
+            avg_body1 = sum(abs(c - o) for o, c in zip(op1[-10:], cl1[-10:])) / 10.0
+            not_spike = avg_body1 <= 0 or abs(cl1[-1] - op1[-1]) <= avg_body1 * 2.0
             rsi1 = calculate_rsi(cl1, 14)
             if anchor_dir == "call":
-                if e21 is not None and min(lo1[-3:]) <= e21 * 1.0025 and cl1[-1] > e21 and cl1[-1] > op1[-1] and (rsi1 is None or 40 <= rsi1 <= 64):
+                if e21 is not None and min(lo1[-3:]) <= e21 * 1.0025 and cl1[-1] > e21 and cl1[-1] > op1[-1] and (rsi1 is None or 40 <= rsi1 <= 62):
                     strategy = "pullback_resume"
-                elif len(c1) >= 22 and cl1[-1] > max(hi1[-21:-1]) and body >= 0.50:
+                elif len(c1) >= 22 and cl1[-1] > max(hi1[-21:-1]) and body >= 0.50 and not_spike:
                     strategy = "breakout_momentum"
             else:
-                if e21 is not None and max(hi1[-3:]) >= e21 * 0.9975 and cl1[-1] < e21 and cl1[-1] < op1[-1] and (rsi1 is None or 36 <= rsi1 <= 60):
+                if e21 is not None and max(hi1[-3:]) >= e21 * 0.9975 and cl1[-1] < e21 and cl1[-1] < op1[-1] and (rsi1 is None or 38 <= rsi1 <= 60):
                     strategy = "pullback_resume"
-                elif len(c1) >= 22 and cl1[-1] < min(lo1[-21:-1]) and body >= 0.50:
+                elif len(c1) >= 22 and cl1[-1] < min(lo1[-21:-1]) and body >= 0.50 and not_spike:
                     strategy = "breakout_momentum"
     except Exception:
         strategy = "trend_continuation"
@@ -2757,12 +2790,19 @@ def place_trade(symbol, signal):
     with state_lock:
         stake_ngn = state["stake_ngn"]
 
-    # Align expiry with the setup: fast 1m structures trade a 2m expiry; trend setups use their anchor.
+    # Enter near the start of a new bar to avoid sloppy mid-candle fills.
+    if not in_entry_window():
+        log.info("Skipping %s entry: outside candle-open window (%ds)", symbol, ENTRY_WINDOW_SECONDS)
+        with state_lock:
+            state["active_trade"] = False
+        return
+
+    # Align expiry with 5m anchor: 5m for trend setups, 3m for confirmed pullbacks/breakouts.
     if signal.get("strategy") in ("pullback_resume", "breakout_momentum"):
-        expiry_minutes = 2
+        expiry_minutes = 3
     else:
-        expiry_minutes = max(1, int(signal["interval"]) // 60)
-    if expiry_minutes not in (1, 2, 5):
+        expiry_minutes = max(3, int(signal["interval"]) // 60)
+    if expiry_minutes not in (1, 2, 3, 5):
         with state_lock:
             state["active_trade"] = False
         return
@@ -2908,6 +2948,12 @@ def place_trade(symbol, signal):
                     pause_reason = f"Consecutive loss limit reached ({consecutive_losses}/{max_consecutive_losses})"
                 elif max_daily_drawdown > 0 and pnl_today <= -abs(max_daily_drawdown):
                     pause_reason = f"Daily drawdown limit reached ({pnl_today:.2f})"
+            elif pnl == 0:
+                # Draw / tie (or unparseable result): NEVER record a draw as a WIN!
+                losses = state["losses_today"]
+                max_losses = state["max_losses_day"]
+                loss_note = " (draw/flat — not counted as win)"
+                pause_reason = ""
             else:
                 state["consecutive_losses"] = 0
                 losses = state["losses_today"]
